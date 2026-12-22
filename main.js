@@ -19,12 +19,14 @@ const fieldDefs = {
         ['w', 'Crop width %', 0.1, 0.1, 40.5, 41.5],
         ['h', 'Crop height %', 0.1, 0.1, 24, 24],
         ['x', 'Crop left %', 0.1, 0.1, 8.5, 49],
-        ['y', 'Crop top %', 0.1, 0.1, 3.5, 3.5]
+        ['y', 'Crop top %', 0.1, 0.1, 3.5, 3.5],
+        ['r', 'Rotate °', 0.1, 0.1, 0, 0]
     ],
     smart: [
         ['w', 'Width %', 0.5, 0.5, 100, 100],
         ['h', 'Height %', 0.5, 0.5, 100, 100],
-        ['z', 'Zoom', 0.01, 0.01, 1.04, 1.04]
+        ['z', 'Zoom', 0.01, 0.01, 1.04, 1.04],
+        ['r', 'Rotate °', 0.1, 0.1, 0, 0]
     ]
 };
 
@@ -38,7 +40,7 @@ function buildFields(mode, side) {
     fieldDefs[mode].forEach(([key, label, buttonStep, step, front, back]) => {
         const id = `${mode}-${side}-${key}`;
         const field = document.createElement('div');
-        field.className = 'field';
+        field.className = key === 'r' ? 'field wide' : 'field';
         field.innerHTML = `
             <label for="${id}">${label}</label>
             <div class="stepper">
@@ -84,6 +86,7 @@ let finalJpegBlob = null;
 let cachedSourceCanvas = null; // rendered PDF page
 let pdfName = '';
 const smartImages = { front: null, back: null };
+let frontName = ''; // file name of the front photo, used for the saved file
 
 let currentMode = 'online';
 let activeSide = 'front';
@@ -97,6 +100,11 @@ const isComplete = () => hasCard('front') && hasCard('back');
 function setStatus(text, warn = false) {
     sizeInfo.innerText = text;
     sizeInfo.classList.toggle('warn', warn);
+}
+
+function defaultPageLabel() {
+    if (!isReady()) return 'A4 page';
+    return currentMode === 'online' ? pdfName : '';
 }
 
 // Brings the whole interface in line with the current mode and loaded files
@@ -114,7 +122,7 @@ function refreshUI() {
     });
     document.getElementById('clear-btn').hidden = !isReady();
     alignBtn.hidden = !isReady();
-    pageLabel.innerText = !isReady() ? 'A4 page' : currentMode === 'online' ? pdfName : '';
+    showNote('');
 
     if (!hasCard(activeSide) && isReady()) activeSide = activeSide === 'front' ? 'back' : 'front';
     selectSide(activeSide);
@@ -446,6 +454,73 @@ function showGuides(side) {
 
 const SNAP_REACH = 6; // screen pixels
 
+// ---- Rotation ----
+
+const MAX_ROTATION = 45;
+
+function rotationInput(side) {
+    return (currentMode === 'online' ? settings : smartSettings)[side].r;
+}
+
+function getRotation(side) {
+    return clamp(num(rotationInput(side).value, 0), -MAX_ROTATION, MAX_ROTATION);
+}
+
+function setRotation(side, degrees) {
+    const input = rotationInput(side);
+    input.value = clamp(degrees, -MAX_ROTATION, MAX_ROTATION).toFixed(1);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+// Tilt belongs to one scan, so a new file starts straight
+function clearRotation(mode, sides) {
+    const group = mode === 'online' ? settings : smartSettings;
+    sides.forEach(side => { group[side].r.value = 0; });
+    editHistory[mode].current = takeSnapshot(mode); // not an undo step of its own
+}
+
+// Show level lines over the card while its rotation changes
+let levelTimer;
+['front', 'back'].forEach(side => {
+    const box = [...cardBoxes].find(b => b.dataset.side === side);
+    [settings, smartSettings].forEach(group => group[side].r.addEventListener('input', () => {
+        draftTuning = true; // keep turning smooth when the image is also tuned
+        cardBoxes.forEach(b => b.classList.toggle('leveling', b === box));
+        clearTimeout(levelTimer);
+        levelTimer = setTimeout(() => box.classList.remove('leveling'), 2000);
+    }));
+});
+
+const straightCache = { front: null, back: null };
+
+// Returns the part of the source to draw, turned upright. Everything after this
+// (margins, guides, stretching, tuning) works on the straightened card.
+function straighten(side, source, crop) {
+    const angle = getRotation(side);
+    if (angle === 0) return { source, crop };
+
+    const key = JSON.stringify([angle, crop]);
+    const cached = straightCache[side];
+    if (cached && cached.original === source && cached.key === key) return cached.result;
+
+    const scale = Math.min(1, 3000 / Math.max(crop.w, crop.h));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(crop.w * scale));
+    canvas.height = Math.max(1, Math.round(crop.h * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate(angle * Math.PI / 180);
+    ctx.scale(scale, scale);
+    ctx.drawImage(source, -(crop.x + crop.w / 2), -(crop.y + crop.h / 2));
+
+    const result = { source: canvas, crop: { x: 0, y: 0, w: canvas.width, h: canvas.height } };
+    straightCache[side] = { original: source, key, result };
+    return result;
+}
+
 cardBoxes.forEach(el => {
     const side = el.dataset.side;
     let drag = null;
@@ -461,6 +536,8 @@ cardBoxes.forEach(el => {
             startX: e.clientX,
             startY: e.clientY,
             pxRatio: renderCanvas.width / previewCanvas.getBoundingClientRect().width,
+            rotation: getRotation(side),
+            rect: el.getBoundingClientRect(),
             card: layout[side],
             box: visibleBox(layout[side])
         };
@@ -475,6 +552,14 @@ cardBoxes.forEach(el => {
             y: (e.clientY - drag.startY) * drag.pxRatio
         };
         if (!delta.x && !delta.y) return;
+        if (edge === 'rotate') {
+            const { rect, startX, startY } = drag;
+            const angleAt = (x, y) => Math.atan2(y - rect.top - rect.height / 2, x - rect.left - rect.width / 2);
+            const turned = (angleAt(e.clientX, e.clientY) - angleAt(startX, startY)) * 180 / Math.PI;
+            setRotation(side, drag.rotation + (turned + 540) % 360 - 180);
+            return;
+        }
+
         const reach = e.ctrlKey ? 0 : SNAP_REACH * drag.pxRatio; // Ctrl = no snapping
 
         if (!edge) {
@@ -518,11 +603,227 @@ cardBoxes.forEach(el => {
 document.getElementById('position-reset').addEventListener('click', () => {
     const group = currentMode === 'online' ? settings : smartSettings;
     Object.values(group[activeSide]).forEach(input => { input.value = input.defaultValue ?? 0; });
-    if (currentMode === 'online') onlinePlacement[activeSide] = newPlacement();
+    if (currentMode === 'online') onlinePlacement[activeSide] = structuredClone(startPlacement[activeSide]);
     requestUpdate();
 });
 
+// ---- Finding the cards on a PDF page ----
+
+// PDFs differ in page size and in where the cards are printed, so look for them:
+// each card's border joins it into one large printed shape. Returns the outlines of
+// the front and back in page pixels, or null when there aren't exactly two such shapes.
+const foundCards = new WeakMap();
+
+function findCards(page) {
+    if (foundCards.has(page)) return foundCards.get(page);
+
+    // Shrink to cells of 4 x 4 pixels that count as printed if any pixel in them is
+    const CELL = 4;
+    const cols = Math.ceil(page.width / CELL), rows = Math.ceil(page.height / CELL);
+    const { data } = page.getContext('2d').getImageData(0, 0, page.width, page.height);
+    const printed = new Uint8Array(cols * rows);
+    for (let y = 0, p = 0; y < page.height; y++) {
+        const row = Math.floor(y / CELL) * cols;
+        for (let x = 0; x < page.width; x++, p += 4) {
+            if (Math.min(data[p], data[p + 1], data[p + 2]) < 200) printed[row + (x >> 2)] = 1;
+        }
+    }
+
+    // Outline every connected shape and keep the ones with the size and shape of a card
+    const cards = [];
+    const stack = [];
+    for (let i = 0; i < printed.length; i++) {
+        if (!printed[i]) continue;
+        printed[i] = 0;
+        stack.push(i);
+        let left = cols, right = 0, top = rows, bottom = 0;
+        while (stack.length) {
+            const cell = stack.pop();
+            const cx = cell % cols, cy = (cell - cx) / cols;
+            left = Math.min(left, cx); right = Math.max(right, cx);
+            top = Math.min(top, cy); bottom = Math.max(bottom, cy);
+            for (let ny = Math.max(0, cy - 1); ny <= Math.min(rows - 1, cy + 1); ny++) {
+                for (let nx = Math.max(0, cx - 1); nx <= Math.min(cols - 1, cx + 1); nx++) {
+                    const next = ny * cols + nx;
+                    if (printed[next]) { printed[next] = 0; stack.push(next); }
+                }
+            }
+        }
+        const w = (right - left + 1) * CELL, h = (bottom - top + 1) * CELL;
+        if (w > page.width * 0.2 && w / h > 1.2 && w / h < 2.1) cards.push({ x: left * CELL, y: top * CELL, w, h });
+    }
+
+    let found = null;
+    if (cards.length === 2 && Math.abs(cards[0].h / cards[1].h - 1) < 0.15) {
+        const sideBySide = Math.abs(cards[0].y - cards[1].y) < cards[0].h / 2;
+        cards.sort((a, b) => sideBySide ? a.x - b.x : a.y - b.y);
+        found = { front: cards[0], back: cards[1] };
+    }
+    foundCards.set(page, found);
+    return found;
+}
+
+// Size of a tilted card itself, from the size of the upright box around it
+function untiltedSize(w, h, degrees) {
+    const angle = Math.min(Math.abs(degrees), MAX_TILT) * Math.PI / 180;
+    const sin = Math.sin(angle), cos = Math.cos(angle);
+    const shrink = cos * cos - sin * sin;
+    return { w: (w * cos - h * sin) / shrink, h: (h * cos - w * sin) / shrink };
+}
+
+// Sets both crops to the whole card, border included, with a little paper around it.
+// The box around a tilted card reaches into its neighbour, so once the rotation is
+// known (straightened) the crop is only as large as the card itself.
+function cropToCards(straightened = false) {
+    const page = cachedSourceCanvas;
+    const cards = findCards(page);
+    if (!cards) return false;
+    const pad = page.width * 0.004; // the cards are only about 1% of the page apart
+    Object.entries(cards).forEach(([side, card]) => {
+        const { w, h } = untiltedSize(card.w, card.h, straightened ? getRotation(side) : 0);
+        const crop = {
+            x: (card.x + (card.w - w) / 2 - pad) / page.width,
+            y: (card.y + (card.h - h) / 2 - pad) / page.height,
+            w: (w + 2 * pad) / page.width,
+            h: (h + 2 * pad) / page.height
+        };
+        Object.entries(crop).forEach(([key, part]) => { settings[side][key].value = (part * 100).toFixed(1); });
+    });
+    return true;
+}
+
+// Where Reset brings an online card back to
+let startPlacement = { front: newPlacement(), back: newPlacement() };
+
+// Crops and lays out a newly loaded PDF
+function prepareOnlineCards() {
+    fieldDefs.online.forEach(([key, , , , front, back]) => {
+        settings.front[key].value = settings.front[key].defaultValue = front;
+        settings.back[key].value = settings.back[key].defaultValue = back;
+    });
+    onlinePlacement.front = newPlacement();
+    onlinePlacement.back = newPlacement();
+    if (cropToCards()) {
+        ['front', 'back'].forEach(side => {
+            Object.values(settings[side]).forEach(input => { input.defaultValue = input.value; });
+        });
+        render();
+        autoAlignOnline();
+    }
+    startPlacement = structuredClone(onlinePlacement);
+    editHistory.online = { undo: [], redo: [], current: takeSnapshot('online') };
+}
+
+// ---- Tilt detection ----
+
+const MAX_TILT = 10;
+
+// Finds how far a card is tilted, in degrees, or null when its lines give no clear answer.
+// Borders, text rows and barcodes are straight: seen along the right angle their edges pile
+// up into a few sharp peaks, while at any other angle they smear out.
+function detectTilt(source, crop) {
+    const scale = Math.min(1, 800 / Math.max(crop.w, crop.h));
+    const canvas = document.createElement('canvas');
+    const w = canvas.width = Math.max(1, Math.round(crop.w * scale));
+    const h = canvas.height = Math.max(1, Math.round(crop.h * scale));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, crop.x, crop.y, crop.w, crop.h, 0, 0, w, h);
+    const { data } = ctx.getImageData(0, 0, w, h);
+    const gray = new Float32Array(w * h);
+    for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+        gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    }
+
+    // Collect edges that run nearly level (rows) or nearly upright (columns).
+    // The rim is skipped, since the photo's own edge is always level.
+    const rows = [], columns = [];
+    const rim = Math.max(2, Math.round(Math.min(w, h) * 0.01));
+    for (let y = rim; y < h - rim; y++) {
+        for (let x = rim; x < w - rim; x++) {
+            const i = y * w + x;
+            const dx = Math.abs(gray[i + 1] - gray[i - 1]);
+            const dy = Math.abs(gray[i + w] - gray[i - w]);
+            if (dy > 24 && dx < dy * 0.35) rows.push(x - w / 2, y - h / 2, Math.min(dy, 120));
+            else if (dx > 24 && dy < dx * 0.35) columns.push(y - h / 2, x - w / 2, Math.min(dx, 120));
+        }
+    }
+
+    const reach = Math.ceil(Math.hypot(w, h) / 2) + 2;
+    const bins = new Float32Array(reach * 2 + 1);
+    // How sharply edges pile up when viewed along an angle
+    const sharpness = (edges, degrees, direction) => {
+        const sin = Math.sin(degrees * Math.PI / 180) * direction;
+        const cos = Math.cos(degrees * Math.PI / 180);
+        bins.fill(0);
+        for (let k = 0; k < edges.length; k += 3) {
+            const at = edges[k + 1] * cos - edges[k] * sin + reach;
+            const bin = Math.floor(at);
+            const part = at - bin;
+            bins[bin] += edges[k + 2] * (1 - part);
+            bins[bin + 1] += edges[k + 2] * part;
+        }
+        // Smoothing keeps exact pixel rows (0 degrees) from having an unfair advantage
+        let sum = 0;
+        for (let b = 1; b < bins.length - 1; b++) {
+            const v = (bins[b - 1] + 2 * bins[b] + bins[b + 1]) / 4;
+            sum += v * v;
+        }
+        return sum;
+    };
+    const score = degrees => sharpness(rows, degrees, 1) + sharpness(columns, degrees, -1);
+
+    if (rows.length + columns.length < 3 * 400) return null; // almost nothing to go by
+    const coarse = [];
+    for (let a = -MAX_TILT - 2; a <= MAX_TILT + 2; a += 0.5) coarse.push({ a, value: score(a) });
+    let best = coarse.reduce((m, c) => c.value > m.value ? c : m);
+    const typical = coarse.map(c => c.value).sort((a, b) => a - b)[coarse.length >> 1];
+    const center = best.a;
+    for (let a = center - 0.5; a <= center + 0.5; a += 0.05) {
+        const value = score(a);
+        if (value > best.value) best = { a, value };
+    }
+    // Clear cards score 1.3 to 5 here; noise and patterns stay near 1.1
+    const clear = best.value > typical * 1.25;
+    return clear && Math.abs(best.a) <= MAX_TILT ? best.a : null;
+}
+
 // ---- Auto-align: both cards at once ----
+
+// Sets every card level, whatever its rotation was, and says what was done.
+// A card whose tilt can't be read keeps the rotation it has.
+function autoStraighten() {
+    const unclear = [];
+    let straightened = false;
+    ['front', 'back'].filter(hasCard).forEach(side => {
+        const img = smartImages[side];
+        const tilt = currentMode === 'online'
+            ? detectTilt(cachedSourceCanvas, getCropRect(cachedSourceCanvas, settings[side]))
+            : detectTilt(img, { x: 0, y: 0, w: img.width, h: img.height });
+        if (tilt === null) {
+            if (getRotation(side) === 0) unclear.push(side);
+            return;
+        }
+        // Less than 0.15 degrees is not visible, so such a card is left untouched
+        const level = Math.abs(tilt) < 0.15 ? 0 : Number((-tilt).toFixed(1));
+        if (level === getRotation(side)) return;
+        rotationInput(side).value = level;
+        straightened = true;
+    });
+    if (unclear.length) return `Check tilt: ${unclear.join(', ')}`;
+    return straightened ? 'Straightened' : '';
+}
+
+let noteTimer;
+
+// Shows a short message above the page for a few seconds
+function showNote(text) {
+    clearTimeout(noteTimer);
+    pageLabel.innerText = text || defaultPageLabel();
+    if (text) noteTimer = setTimeout(() => { pageLabel.innerText = defaultPageLabel(); }, 5000);
+}
 
 function autoAlignOnline() {
     // Natural size of each printed card, without its margin or any stretching
@@ -553,26 +854,37 @@ function autoAlignSmart() {
     const sides = ['front', 'back'].filter(hasCard);
     // A photo already cropped to the card fills its frame edge to edge. One with a clearly
     // different shape would look stretched that way, so it is only centered.
-    const fits = side => {
+    const cards = {};
+    sides.forEach(side => {
+        const { width: w, height: h } = smartImages[side];
         const { win } = layout[side];
-        const ratio = smartImages[side].width / smartImages[side].height / (win.w / win.h);
-        return ratio > 0.9 && ratio < 1.1;
-    };
+        // Size of the straightened card inside its photo: a photo cropped tightly around
+        // a tilted card is a bit larger than the card itself
+        const { w: cardW, h: cardH } = untiltedSize(w, h, getRotation(side));
+        const ratio = cardW / cardH / (win.w / win.h);
+        cards[side] = { w: w / cardW, h: h / cardH, fits: ratio > 0.9 && ratio < 1.1 };
+    });
     sides.forEach(side => {
         const p = smartSettings[side];
         p.x.value = p.y.value = 0;
         p.w.value = p.h.value = 100;
-        p.z.value = fits(side) ? 1 : p.z.defaultValue;
+        p.z.value = cards[side].fits ? 1 : p.z.defaultValue;
     });
     render(); // the zoom changes each card's base size
-    sides.filter(fits).forEach(side => {
+    sides.filter(side => cards[side].fits).forEach(side => {
         const { win } = layout[side];
-        Object.values(AXES).forEach(axis => setAxis(side, axis, win[axis.pos], win[axis.size]));
+        Object.values(AXES).forEach(axis => {
+            const length = win[axis.size] * cards[side][axis.size];
+            setAxis(side, axis, win[axis.pos] + (win[axis.size] - length) / 2, length);
+        });
     });
 }
 
 alignBtn.addEventListener('click', () => {
-    if (renderFrame !== null) render();
+    if (currentMode === 'online') cropToCards();
+    showNote(autoStraighten());
+    if (currentMode === 'online') cropToCards(true);
+    render(); // the straightened cards have new borders to align
     if (currentMode === 'online') autoAlignOnline();
     else autoAlignSmart();
     requestUpdate();
@@ -798,6 +1110,8 @@ function loadSmartImage(file, side) {
         const img = new Image();
         img.onload = () => {
             smartImages[side] = img;
+            clearRotation('smart', [side]);
+            if (side === 'front') frontName = file.name;
             activeSide = side;
             refreshUI();
         };
@@ -830,6 +1144,8 @@ async function loadPdf(file) {
         if (run !== pdfRun) return; // another PDF was chosen meanwhile
         cachedSourceCanvas = canvas;
         pdfName = file.name;
+        currentMode = 'online';
+        prepareOnlineCards();
     } catch (error) {
         console.error(error);
         if (run !== pdfRun) return;
@@ -875,19 +1191,19 @@ function findMargins(side, source, crop) {
     return margins;
 }
 
-function drawCroppedImages(ctx, sourceCanvas) {
-    // Get crop parameters (convert percentage to pixels)
-    const getCropRect = (settingsObj) => {
-        return {
-            x: (parseFloat(settingsObj.x.value) / 100) * sourceCanvas.width,
-            y: (parseFloat(settingsObj.y.value) / 100) * sourceCanvas.height,
-            w: (parseFloat(settingsObj.w.value) / 100) * sourceCanvas.width,
-            h: (parseFloat(settingsObj.h.value) / 100) * sourceCanvas.height
-        };
+// Crop settings (percentages) as pixels of the PDF page
+function getCropRect(source, { x, y, w, h }) {
+    return {
+        x: num(x.value, 0) / 100 * source.width,
+        y: num(y.value, 0) / 100 * source.height,
+        w: Math.max(num(w.value, 1), 1) / 100 * source.width,
+        h: Math.max(num(h.value, 1), 1) / 100 * source.height
     };
+}
 
-    const frontRect = getCropRect(settings.front);
-    const backRect = getCropRect(settings.back);
+function drawCroppedImages(ctx, sourceCanvas) {
+    const frontRect = getCropRect(sourceCanvas, settings.front);
+    const backRect = getCropRect(sourceCanvas, settings.back);
 
     // We will place the left (front) image on top, and right (back) image on bottom.
     
@@ -935,9 +1251,10 @@ function drawCroppedImages(ctx, sourceCanvas) {
     const page = { x: 0, y: 0, w: A4_WIDTH, h: A4_HEIGHT };
     const drawCard = (side, crop, base) => {
         const img = placeRect(base, onlinePlacement[side]);
-        const src = getTunedSource(side, sourceCanvas, crop, true);
+        const straight = straighten(side, sourceCanvas, crop);
+        const src = getTunedSource(side, straight.source, straight.crop, true);
         ctx.drawImage(src.image, src.x, src.y, src.w, src.h, img.x, img.y, img.w, img.h);
-        layout[side] = { win: page, base, img, inset: findMargins(side, sourceCanvas, crop) };
+        layout[side] = { win: page, base, img, inset: findMargins(side, straight.source, straight.crop) };
     };
 
     // The crops include white paper that overlaps the other card. Multiply keeps
@@ -1020,7 +1337,8 @@ function drawSmartImages(ctx) {
         const rect = placeRect(base, settings);
         layout[side] = { win: { x: wx, y: wy, w: ww, h: wh }, base, img: rect, inset: noMargins };
         
-        const src = getTunedSource(side, img, { x: 0, y: 0, w: img.width, h: img.height }, false);
+        const straight = straighten(side, img, { x: 0, y: 0, w: img.width, h: img.height });
+        const src = getTunedSource(side, straight.source, straight.crop, false);
         ctx.drawImage(src.image, src.x, src.y, src.w, src.h, rect.x, rect.y, rect.w, rect.h);
         
         ctx.restore();
@@ -1109,6 +1427,12 @@ async function optimizeAndGenerateBlob() {
     else setStatus(summary);
 }
 
+// Online: same name as the PDF. Smart: name of the front photo plus "-A4".
+function outputName() {
+    const baseName = name => name.replace(/\.[^.]+$/, '');
+    return currentMode === 'online' ? `${baseName(pdfName)}.jpeg` : `${baseName(frontName)}-A4.jpeg`;
+}
+
 downloadBtn.addEventListener('click', async () => {
     // Make sure the very latest adjustments are in the saved file
     downloadBtn.disabled = true;
@@ -1121,7 +1445,7 @@ downloadBtn.addEventListener('click', async () => {
     const url = URL.createObjectURL(finalJpegBlob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'NID_Processed_A4.jpg';
+    a.download = outputName();
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

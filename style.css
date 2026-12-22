@@ -90,7 +90,7 @@ h2 {
 .controls[inert] { opacity: 0.35; }
 
 section {
-    padding: clamp(8px, 1.9cqh, 22px) 20px clamp(8px, 2.1cqh, 26px);
+    padding: clamp(6px, 1.7cqh, 22px) 20px clamp(6px, 1.9cqh, 26px);
     border-top: 1px solid var(--line);
 }
 
@@ -200,6 +200,17 @@ section {
     color: var(--muted);
 }
 
+/* Label and stepper side by side, below the other fields */
+.field.wide {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    align-items: center;
+    gap: 12px;
+}
+
+.field.wide label { margin: 0; }
+
 .stepper {
     display: flex;
     background: var(--field);
@@ -208,7 +219,7 @@ section {
 
 .stepper button {
     flex: 0 0 28px;
-    height: clamp(24px, 3.8cqh, 32px);
+    height: clamp(22px, 3.7cqh, 32px);
     color: var(--muted);
     border-radius: 5px;
     touch-action: none;
@@ -238,7 +249,7 @@ section {
     grid-template-columns: 74px 1fr 32px;
     align-items: center;
     gap: 8px;
-    height: clamp(22px, 4.1cqh, 40px);
+    height: clamp(19px, 3.9cqh, 40px);
     font-size: 13px;
 }
 
@@ -439,6 +450,41 @@ footer {
 .card-box i[data-edge="top"] { top: 0; }
 .card-box i[data-edge="bottom"] { bottom: 0; }
 
+.card-box i[data-edge="rotate"] {
+    top: 10px;
+    right: 14px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    cursor: grab;
+}
+
+.card-box i[data-edge="rotate"]:active { cursor: grabbing; }
+
+.card-box i svg {
+    display: block;
+    padding: 3px;
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 1.5;
+    pointer-events: none;
+}
+
+.card-box i:hover svg { stroke: #fff; }
+
+/* Level lines over a card while it is being rotated */
+.card-box.leveling { outline-color: #e5348b; }
+
+.card-box.leveling::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+        repeating-linear-gradient(to right, rgba(229, 52, 139, 0.75) 0 1px, transparent 1px 12.5%),
+        repeating-linear-gradient(to bottom, rgba(229, 52, 139, 0.75) 0 1px, transparent 1px 12.5%);
+}
+
 /* Alignment guides */
 .guide {
     position: absolute;
@@ -451,7 +497,7 @@ footer {
 .guide.y { left: 0; right: 0; height: 2px; margin-top: -1px; }
 
 /* Short windows: title beside the switch, file size on one line */
-@container (max-height: 620px) {
+@container (max-height: 700px) {
     header { display: flex; align-items: center; gap: 12px; }
     h1 { margin: 0; font-size: 14px; line-height: 1.2; }
     .segmented { flex: 1; font-size: 13px; }

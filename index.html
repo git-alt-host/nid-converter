@@ -98,7 +98,7 @@
         <div class="page">
             <div class="page-bar">
                 <span id="page-label"></span>
-                <button class="text-btn" id="align-btn">Auto-align</button>
+                <button class="text-btn" id="align-btn" title="Straighten, size and position both cards">Auto-align</button>
                 <button class="text-btn" data-pick="pdf">Replace PDF</button>
                 <button class="text-btn" data-pick="front">Replace front</button>
                 <button class="text-btn" data-pick="back">Replace back</button>
@@ -110,9 +110,11 @@
 
                 <div class="card-box" data-side="front" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
                     <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
+                    <i data-edge="rotate" title="Drag to rotate"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8 A5 5 0 1 1 11 4 M11.5 1.5 V4.5 H8.5"/></svg></i>
                 </div>
                 <div class="card-box" data-side="back" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
                     <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
+                    <i data-edge="rotate" title="Drag to rotate"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8 A5 5 0 1 1 11 4 M11.5 1.5 V4.5 H8.5"/></svg></i>
                 </div>
 
                 <button class="upload-box" data-pick="pdf">
