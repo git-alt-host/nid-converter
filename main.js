@@ -1,338 +1,881 @@
-const dropZoneOnline = document.getElementById('drop-zone-online');
-const fileInputOnline = document.getElementById('file-input-online');
-const smartModeUpload = document.getElementById('smart-mode-upload');
-const dropZoneFront = document.getElementById('drop-zone-front');
-const fileInputFront = document.getElementById('file-input-front');
-const dropZoneBack = document.getElementById('drop-zone-back');
-const fileInputBack = document.getElementById('file-input-back');
+const A4_WIDTH = 2480; // A4 at 300 DPI
+const A4_HEIGHT = 3508;
 
-const tabOnline = document.getElementById('tab-online');
-const tabSmart = document.getElementById('tab-smart');
-
-const statusContainer = document.getElementById('status-container');
-const statusText = document.getElementById('status-text');
-const controlsPanel = document.getElementById('controls-panel');
-const smartControlsPanel = document.getElementById('smart-controls-panel');
-const actionPanel = document.getElementById('action-panel');
+const controls = document.getElementById('controls');
 const downloadBtn = document.getElementById('download-btn');
 const sizeInfo = document.getElementById('size-info');
-const previewContainer = document.getElementById('preview-container');
-const emptyState = document.getElementById('empty-state');
+const pageLabel = document.getElementById('page-label');
+const alignBtn = document.getElementById('align-btn');
+const stage = document.getElementById('stage');
 const previewCanvas = document.getElementById('preview-canvas');
 const renderCanvas = document.getElementById('render-canvas');
-const settings = {
-    front: {
-        x: document.getElementById('front-x'),
-        y: document.getElementById('front-y'),
-        w: document.getElementById('front-w'),
-        h: document.getElementById('front-h')
-    },
-    back: {
-        x: document.getElementById('back-x'),
-        y: document.getElementById('back-y'),
-        w: document.getElementById('back-w'),
-        h: document.getElementById('back-h')
-    }
+const cardBoxes = document.querySelectorAll('.card-box');
+const uploadBoxes = document.querySelectorAll('.upload-box');
+
+// Number fields: [key, label, step of the -/+ buttons, step of the input, default front, default back]
+const fieldDefs = {
+    // Which part of the PDF page is cut out for each card, in %
+    online: [
+        ['w', 'Crop width %', 0.1, 0.1, 40.5, 41.5],
+        ['h', 'Crop height %', 0.1, 0.1, 24, 24],
+        ['x', 'Crop left %', 0.1, 0.1, 8.5, 49],
+        ['y', 'Crop top %', 0.1, 0.1, 3.5, 3.5]
+    ],
+    smart: [
+        ['w', 'Width %', 0.5, 0.5, 100, 100],
+        ['h', 'Height %', 0.5, 0.5, 100, 100],
+        ['z', 'Zoom', 0.01, 0.01, 1.04, 1.04]
+    ]
 };
 
+// Builds one group of fields and returns its inputs by key
+function buildFields(mode, side) {
+    const group = document.createElement('div');
+    group.className = 'fields';
+    group.dataset.mode = mode;
+    group.dataset.side = side;
+    const inputs = {};
+    fieldDefs[mode].forEach(([key, label, buttonStep, step, front, back]) => {
+        const id = `${mode}-${side}-${key}`;
+        const field = document.createElement('div');
+        field.className = 'field';
+        field.innerHTML = `
+            <label for="${id}">${label}</label>
+            <div class="stepper">
+                <button data-delta="${-buttonStep}" aria-label="Decrease ${label}">−</button>
+                <input type="number" id="${id}" value="${side === 'front' ? front : back}" step="${step}">
+                <button data-delta="${buttonStep}" aria-label="Increase ${label}">+</button>
+            </div>`;
+        inputs[key] = field.querySelector('input');
+        field.querySelectorAll('button').forEach(btn => {
+            const delta = Number(btn.dataset.delta);
+            repeatWhileHeld(btn, () => adjustValue(inputs[key], delta));
+        });
+        group.append(field);
+    });
+    document.getElementById('fields').append(group);
+    return inputs;
+}
+
+const settings = { front: buildFields('online', 'front'), back: buildFields('online', 'back') };
+// x/y have no number field: they are set by dragging the card or with the arrow pad
 const smartSettings = {
-    front: {
-        x: document.getElementById('smart-front-x'),
-        y: document.getElementById('smart-front-y'),
-        z: document.getElementById('smart-front-z')
-    },
-    back: {
-        x: document.getElementById('smart-back-x'),
-        y: document.getElementById('smart-back-y'),
-        z: document.getElementById('smart-back-z')
-    }
+    front: { x: { value: 0 }, y: { value: 0 }, ...buildFields('smart', 'front') },
+    back: { x: { value: 0 }, y: { value: 0 }, ...buildFields('smart', 'back') }
 };
+
+// Where each online card sits on the page. Same {value} shape as the smart inputs,
+// so both modes share the drag/stretch code: x/y = offset in A4 pixels, w/h = stretch in %.
+const newPlacement = () => ({ x: { value: 0 }, y: { value: 0 }, w: { value: 100 }, h: { value: 100 } });
+const onlinePlacement = { front: newPlacement(), back: newPlacement() };
+
+const newTune = () => ({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, sharpness: 0 });
+const tuning = {
+    online: { front: newTune(), back: newTune() },
+    smart: { front: newTune(), back: newTune() }
+};
+
+// Geometry of the last draw, per card, in A4 pixels: { win, base, img, inset }
+// win = visible frame, base = card before move/stretch, img = card as drawn,
+// inset = white margin around the printed card inside img, as fractions of its size
+const layout = { front: null, back: null };
 
 let finalJpegBlob = null;
-let currentPdfFile = null;
-let cachedSourceCanvas = null;
+let cachedSourceCanvas = null; // rendered PDF page
+let pdfName = '';
+const smartImages = { front: null, back: null };
 
 let currentMode = 'online';
-let smartFrontImg = null;
-let smartBackImg = null;
+let activeSide = 'front';
 
-// Mode Switching
-tabOnline.addEventListener('click', (e) => {
-    e.preventDefault();
-    currentMode = 'online';
-    tabOnline.classList.add('active');
-    tabSmart.classList.remove('active');
-    
-    dropZoneOnline.style.display = 'block';
-    smartModeUpload.style.display = 'none';
-    resetUI();
-});
+function hasCard(side) {
+    return currentMode === 'online' ? !!cachedSourceCanvas : !!smartImages[side];
+}
+const isReady = () => hasCard('front') || hasCard('back');
+const isComplete = () => hasCard('front') && hasCard('back');
 
-tabSmart.addEventListener('click', (e) => {
-    e.preventDefault();
-    currentMode = 'smart';
-    tabSmart.classList.add('active');
-    tabOnline.classList.remove('active');
-    
-    dropZoneOnline.style.display = 'none';
-    smartModeUpload.style.display = 'flex';
-    resetUI();
-});
-
-// Drag and drop events setup for a given zone and input
-function setupDropZone(zone, input, callback) {
-    ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
-        zone.addEventListener(eventName, preventDefaults, false);
-    });
-
-    ['dragenter', 'dragover'].forEach(eventName => {
-        zone.addEventListener(eventName, () => zone.classList.add('dragover'), false);
-    });
-
-    ['dragleave', 'drop'].forEach(eventName => {
-        zone.addEventListener(eventName, () => zone.classList.remove('dragover'), false);
-    });
-
-    zone.addEventListener('drop', (e) => {
-        let dt = e.dataTransfer;
-        let files = dt.files;
-        callback(files);
-    });
-
-    zone.addEventListener('click', () => {
-        input.click();
-    });
-
-    input.addEventListener('change', function() {
-        callback(this.files);
-    });
+function setStatus(text, warn = false) {
+    sizeInfo.innerText = text;
+    sizeInfo.classList.toggle('warn', warn);
 }
 
-setupDropZone(dropZoneOnline, fileInputOnline, handleOnlineFiles);
-setupDropZone(dropZoneFront, fileInputFront, (files) => handleSmartFiles(files, 'front'));
-setupDropZone(dropZoneBack, fileInputBack, (files) => handleSmartFiles(files, 'back'));
+// Brings the whole interface in line with the current mode and loaded files
+function refreshUI() {
+    document.querySelectorAll('#mode-switch button').forEach(b => {
+        b.classList.toggle('active', b.dataset.mode === currentMode);
+    });
 
-function preventDefaults(e) {
-    e.preventDefault();
-    e.stopPropagation();
+    // An upload box shows while its slot is empty, a replace button once it is filled
+    document.querySelectorAll('[data-pick]').forEach(el => {
+        const pick = el.dataset.pick;
+        const inMode = (pick === 'pdf') === (currentMode === 'online');
+        const filled = hasCard(pick === 'pdf' ? 'front' : pick);
+        el.hidden = !inMode || filled === el.classList.contains('upload-box');
+    });
+    document.getElementById('clear-btn').hidden = !isReady();
+    alignBtn.hidden = !isReady();
+    pageLabel.innerText = !isReady() ? 'A4 page' : currentMode === 'online' ? pdfName : '';
+
+    if (!hasCard(activeSide) && isReady()) activeSide = activeSide === 'front' ? 'back' : 'front';
+    selectSide(activeSide);
+    controls.inert = !isReady();
+    downloadBtn.disabled = !isComplete();
+
+    // Whatever was being saved belongs to the previous state
+    clearTimeout(debounceTimer);
+    outputVersion++;
+    outputDirty = false;
+    finalJpegBlob = null;
+    setStatus('');
+    updateHistoryButtons();
+    render();
+    requestUpdate();
 }
 
-// Expose adjustValue globally for HTML inline onclick handlers
-window.adjustValue = function(inputId, delta) {
-    const input = document.getElementById(inputId);
-    if (input) {
-        let currentVal = parseFloat(input.value);
-        let newVal = currentVal + delta;
-        
-        // Determine precision based on the input's step attribute
-        let decimals = 1; // Default
-        if (input.step) {
-            const stepStr = input.step.toString();
-            if (stepStr.includes('.')) {
-                decimals = stepStr.split('.')[1].length;
-            } else {
-                decimals = 0;
-            }
-        }
-        
-        input.value = newVal.toFixed(decimals);
-        
-        // Dispatch input event to trigger the live preview update
-        const event = new Event('input', { bubbles: true });
-        input.dispatchEvent(event);
-    }
-};
+document.querySelectorAll('#mode-switch button').forEach(btn => {
+    btn.addEventListener('click', () => {
+        currentMode = btn.dataset.mode;
+        refreshUI();
+    });
+});
+
+document.getElementById('clear-btn').addEventListener('click', () => {
+    if (currentMode === 'online') cachedSourceCanvas = null;
+    else smartImages.front = smartImages.back = null;
+    refreshUI();
+});
+
+// ---- Uploads: click a box, or drop a file on the page ----
+
+function loadFile(pick, file) {
+    if (!file) return;
+    if (pick === 'pdf') loadPdf(file);
+    else loadSmartImage(file, pick);
+}
+
+document.querySelectorAll('[data-pick]').forEach(el => {
+    el.addEventListener('click', () => document.getElementById(`file-input-${el.dataset.pick}`).click());
+});
+
+['pdf', 'front', 'back'].forEach(pick => {
+    const input = document.getElementById(`file-input-${pick}`);
+    input.addEventListener('change', () => {
+        loadFile(pick, input.files[0]);
+        input.value = ''; // so the same file can be chosen again
+    });
+});
+
+// The slot under the pointer: the whole page for a PDF, its upper or lower half for photos
+function dropTarget(e) {
+    if (currentMode === 'online') return 'pdf';
+    const rect = stage.getBoundingClientRect();
+    const frames = smartFrames();
+    const middle = (frames.front.y + frames.front.h + frames.back.y) / 2 / A4_HEIGHT;
+    return (e.clientY - rect.top) / rect.height < middle ? 'front' : 'back';
+}
+
+function highlightDrop(pick) {
+    uploadBoxes.forEach(b => b.classList.toggle('dragover', b.dataset.pick === pick));
+    cardBoxes.forEach(b => b.classList.toggle('dragover', pick === 'pdf' || b.dataset.side === pick));
+}
+
+// Catch drops everywhere, so a near miss doesn't make the browser open the file
+window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    highlightDrop(stage.contains(e.target) ? dropTarget(e) : null);
+});
+window.addEventListener('dragleave', (e) => {
+    if (!e.relatedTarget) highlightDrop(null);
+});
+window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    highlightDrop(null);
+    if (stage.contains(e.target)) loadFile(dropTarget(e), e.dataTransfer.files[0]);
+});
+
+// ---- Number fields ----
+
+function adjustValue(input, delta) {
+    // Keep as many decimals as the input's step has
+    const decimals = (input.step.split('.')[1] || '').length;
+    input.value = (num(input.value, 0) + delta).toFixed(decimals);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+}
 
 let adjustInterval;
 let adjustTimeout;
 
-window.startAdjusting = function(inputId, delta) {
-    // Fire immediately once
-    window.adjustValue(inputId, delta);
-    
-    // Set timeout to start continuous adjustment
-    adjustTimeout = setTimeout(() => {
-        adjustInterval = setInterval(() => {
-            window.adjustValue(inputId, delta);
-        }, 100); // 10 ticks a second
-    }, 400); // Wait 400ms before repeating
-};
+// Run once on press, then keep going while the button is held
+function repeatWhileHeld(btn, action) {
+    btn.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        stopAdjusting();
+        action();
+        adjustTimeout = setTimeout(() => {
+            adjustInterval = setInterval(action, 100);
+        }, 400);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(n => btn.addEventListener(n, stopAdjusting));
+    btn.addEventListener('click', (e) => {
+        if (e.detail === 0) action(); // keyboard
+    });
+}
 
-window.stopAdjusting = function() {
+function stopAdjusting() {
     clearTimeout(adjustTimeout);
     clearInterval(adjustInterval);
-};
+}
+
+// Arrow pad: moves the selected card on the page, same as dragging it
+const PAD_STEP = 10; // A4 pixels, a little under 1 mm
+
+document.querySelectorAll('#move-pad button').forEach(btn => {
+    repeatWhileHeld(btn, () => {
+        if (!layout[activeSide]) return;
+        if (renderFrame !== null) render(); // start from the card's latest position
+        const axis = Number(btn.dataset.x) ? AXES.x : AXES.y;
+        const step = Number(btn.dataset[axis.pos]) * PAD_STEP;
+        const card = layout[activeSide];
+        const start = card.img[axis.pos] + step;
+        // Half a step: lands exactly on a guide when close, and the next press moves off it
+        const snap = snapOffset(activeSide, axis, contentPoints(card, axis, start), PAD_STEP / 2);
+        setAxis(activeSide, axis, start + snap, card.img[axis.size]);
+        showGuides(activeSide);
+        clearTimeout(guideTimer);
+        guideTimer = setTimeout(hideGuides, 1000);
+        requestUpdate();
+    });
+});
 
 // Update preview when settings change
 let debounceTimer;
-Object.values(settings.front).concat(Object.values(settings.back)).forEach(input => {
-    input.addEventListener('input', () => {
-        if (cachedSourceCanvas && currentMode === 'online') {
-            drawCroppedImages(cachedSourceCanvas);
-            
-            clearTimeout(debounceTimer);
-            sizeInfo.innerText = 'Re-calculating final size...';
-            sizeInfo.style.color = 'var(--text-secondary)';
-            
-            debounceTimer = setTimeout(async () => {
-                await optimizeAndGenerateBlob(true);
-            }, 500);
-        }
-    });
-});
+let renderFrame = null;
+let outputDirty = false; // preview changed since finalJpegBlob was made
+let outputVersion = 0;
 
-Object.values(smartSettings.front).concat(Object.values(smartSettings.back)).forEach(input => {
-    input.addEventListener('input', () => {
-        if (smartFrontImg && smartBackImg && currentMode === 'smart') {
-            drawSmartImages();
-            
-            clearTimeout(debounceTimer);
-            sizeInfo.innerText = 'Re-calculating final size...';
-            sizeInfo.style.color = 'var(--text-secondary)';
-            
-            debounceTimer = setTimeout(async () => {
-                await optimizeAndGenerateBlob(true);
-            }, 500);
-        }
-    });
-});
+function render() {
+    cancelAnimationFrame(renderFrame);
+    renderFrame = null;
 
-function handleOnlineFiles(files) {
-    if (files.length === 0) return;
-    const file = files[0];
-    if (file.type !== 'application/pdf') {
-        alert('Please upload a valid PDF file.');
-        return;
-    }
-    
-    currentPdfFile = file;
-    processPDF(file);
+    renderCanvas.width = A4_WIDTH;
+    renderCanvas.height = A4_HEIGHT;
+    const ctx = renderCanvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, A4_WIDTH, A4_HEIGHT);
+
+    layout.front = layout.back = null;
+    if (currentMode === 'smart') drawSmartImages(ctx);
+    else if (cachedSourceCanvas) drawCroppedImages(ctx, cachedSourceCanvas);
+
+    previewCanvas.width = Math.round(A4_WIDTH / 3);
+    previewCanvas.height = Math.round(A4_HEIGHT / 3);
+    previewCanvas.getContext('2d').drawImage(renderCanvas, 0, 0, previewCanvas.width, previewCanvas.height);
+    updateCardBoxes();
 }
 
-function handleSmartFiles(files, type) {
-    if (files.length === 0) return;
-    const file = files[0];
-    if (!file.type.startsWith('image/')) {
-        alert('Please upload an image file.');
+// Redraw at most once per frame, then recalculate the output file once things settle
+function requestUpdate() {
+    if (!isReady()) return;
+    if (renderFrame === null) renderFrame = requestAnimationFrame(render);
+    clearTimeout(debounceTimer);
+    if (!isComplete()) {
+        setStatus(`Add the ${hasCard('front') ? 'back' : 'front'} image to save`);
         return;
     }
 
+    outputDirty = true;
+    outputVersion++;
+    setStatus('Calculating file size…');
+    debounceTimer = setTimeout(() => {
+        if (renderFrame !== null) render();
+        optimizeAndGenerateBlob();
+    }, 500);
+}
+
+[settings, smartSettings].forEach(group => {
+    [group.front, group.back].forEach(card => {
+        Object.values(card).forEach(input => input.addEventListener?.('input', requestUpdate));
+    });
+});
+
+// ---- Move and stretch cards directly on the preview ----
+
+const num = (value, fallback) => {
+    const n = parseFloat(value);
+    return Number.isFinite(n) ? n : fallback;
+};
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+function getPlacement(side) {
+    return (currentMode === 'smart' ? smartSettings : onlinePlacement)[side];
+}
+
+// Apply a card's offset and stretch to its base rectangle (offsets are from its center)
+function placeRect(base, p) {
+    const w = base.w * Math.max(num(p.w.value, 100), 1) / 100;
+    const h = base.h * Math.max(num(p.h.value, 100), 1) / 100;
+    return {
+        x: base.x + (base.w - w) / 2 + num(p.x.value, 0),
+        y: base.y + (base.h - h) / 2 + num(p.y.value, 0),
+        w, h
+    };
+}
+
+const AXES = {
+    x: { pos: 'x', size: 'w', before: 'left', after: 'right' },
+    y: { pos: 'y', size: 'h', before: 'top', after: 'bottom' }
+};
+
+// Start, middle and end of the printed card along an axis, without its white margin
+function contentPoints({ img, inset }, { pos, size, before, after }, start = img[pos], length = img[size]) {
+    const lo = start + inset[before] * length;
+    const hi = start + (1 - inset[after]) * length;
+    return [lo, (lo + hi) / 2, hi];
+}
+
+// The part of the card visible inside its frame; this is what gets the handles
+function visibleBox(card) {
+    const { win } = card;
+    const box = {};
+    Object.values(AXES).forEach(axis => {
+        const { pos, size } = axis;
+        const [start, , end] = contentPoints(card, axis);
+        const lo = Math.max(win[pos], start);
+        const hi = Math.min(win[pos] + win[size], end);
+        const gone = hi - lo < 40;
+        box[pos] = gone ? win[pos] : lo;
+        box[size] = gone ? win[size] : hi - lo;
+    });
+    return box;
+}
+
+function updateCardBoxes() {
+    cardBoxes.forEach(el => {
+        const card = layout[el.dataset.side];
+        el.hidden = !card;
+        if (!card) return;
+        const box = visibleBox(card);
+        el.style.left = `${box.x / renderCanvas.width * 100}%`;
+        el.style.top = `${box.y / renderCanvas.height * 100}%`;
+        el.style.width = `${box.w / renderCanvas.width * 100}%`;
+        el.style.height = `${box.h / renderCanvas.height * 100}%`;
+    });
+}
+
+// Choose which card the sidebar controls
+function selectSide(side) {
+    activeSide = side;
+    cardBoxes.forEach(b => b.classList.toggle('selected', b.dataset.side === side));
+    document.querySelectorAll('#side-switch button').forEach(b => {
+        b.classList.toggle('active', b.dataset.side === side);
+        b.disabled = !hasCard(b.dataset.side);
+    });
+    document.getElementById('fields').dataset.mode = currentMode;
+    document.querySelectorAll('.fields').forEach(f => {
+        f.hidden = f.dataset.mode !== currentMode || f.dataset.side !== side;
+    });
+    syncTuneInputs();
+}
+
+document.querySelectorAll('#side-switch button').forEach(btn => {
+    btn.addEventListener('click', () => selectSide(btn.dataset.side));
+});
+
+// Write one axis of a card's new rectangle back into its settings
+function setAxis(side, { pos, size }, start, length) {
+    const { base } = layout[side];
+    const p = getPlacement(side);
+    const stretch = length / base[size] * 100;
+    p[pos].value = start + length / 2 - (base[pos] + base[size] / 2);
+    p[size].value = p[size] instanceof HTMLInputElement ? stretch.toFixed(1) : stretch;
+}
+
+// ---- Alignment guides ----
+
+// Lines a card can align to: its frame (or the page) and the other card
+function guideLines(side, axis) {
+    const { win } = layout[side];
+    const lines = [win[axis.pos], win[axis.pos] + win[axis.size] / 2, win[axis.pos] + win[axis.size]];
+    const other = layout[side === 'front' ? 'back' : 'front'];
+    if (!other) return lines;
+    // Skip edges of the other card that are hidden outside its frame
+    const start = other.win[axis.pos], end = start + other.win[axis.size];
+    return lines.concat(contentPoints(other, axis).filter(p => p >= start && p <= end));
+}
+
+// How far to shift so that the nearest of these points lands on a line, or 0 if none is close
+function snapOffset(side, axis, points, reach) {
+    let best = 0;
+    let distance = reach;
+    guideLines(side, axis).forEach(line => points.forEach(point => {
+        const d = Math.abs(line - point);
+        if (d <= distance) {
+            distance = d;
+            best = line - point;
+        }
+    }));
+    return best;
+}
+
+let guideTimer;
+
+function hideGuides() {
+    document.querySelectorAll('.guide').forEach(g => g.remove());
+}
+
+// Draw every line the card is aligned with right now
+function showGuides(side) {
+    clearTimeout(guideTimer);
+    hideGuides();
+    const card = { ...layout[side], img: placeRect(layout[side].base, getPlacement(side)) };
+    Object.values(AXES).forEach(axis => {
+        const pageSize = axis.pos === 'x' ? A4_WIDTH : A4_HEIGHT;
+        const points = contentPoints(card, axis);
+        const drawn = [];
+        guideLines(side, axis).forEach(line => {
+            if (drawn.some(d => Math.abs(d - line) < 3) || !points.some(p => Math.abs(p - line) < 1.5)) return;
+            drawn.push(line);
+            const guide = document.createElement('div');
+            guide.className = `guide ${axis.pos}`;
+            // Keep lines on the very edge of the page visible
+            guide.style[axis.before] = `${clamp(line / pageSize * 100, 0.1, 99.8)}%`;
+            stage.append(guide);
+        });
+    });
+}
+
+const SNAP_REACH = 6; // screen pixels
+
+cardBoxes.forEach(el => {
+    const side = el.dataset.side;
+    let drag = null;
+
+    el.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        if (renderFrame !== null) render();
+        selectSide(side);
+        el.setPointerCapture(e.pointerId);
+        drag = {
+            edge: e.target.dataset.edge,
+            startX: e.clientX,
+            startY: e.clientY,
+            pxRatio: renderCanvas.width / previewCanvas.getBoundingClientRect().width,
+            card: layout[side],
+            box: visibleBox(layout[side])
+        };
+    });
+
+    el.addEventListener('pointermove', (e) => {
+        if (!drag) return;
+        const { card, box, edge } = drag;
+        const { win, base, img } = card;
+        const delta = {
+            x: (e.clientX - drag.startX) * drag.pxRatio,
+            y: (e.clientY - drag.startY) * drag.pxRatio
+        };
+        if (!delta.x && !delta.y) return;
+        const reach = e.ctrlKey ? 0 : SNAP_REACH * drag.pxRatio; // Ctrl = no snapping
+
+        if (!edge) {
+            Object.values(AXES).forEach(axis => {
+                const { pos, size } = axis;
+                let start = img[pos] + delta[pos];
+                if (reach) start += snapOffset(side, axis, contentPoints(card, axis, start), reach);
+                // Always leave a bit of the card in view so it can be grabbed again
+                start = clamp(start, win[pos] + 80 - img[size], win[pos] + win[size] - 80);
+                setAxis(side, axis, start, img[size]);
+            });
+        } else {
+            // Scale along one axis, keeping the opposite edge where it is
+            const axis = edge === 'left' || edge === 'right' ? AXES.x : AXES.y;
+            const { pos, size } = axis;
+            const fromStart = edge === axis.before;
+            const boxLength = box[size];
+            const anchor = box[pos] + (fromStart ? boxLength : 0);
+            let k = (boxLength + (fromStart ? -delta[pos] : delta[pos])) / boxLength;
+
+            // Snap the printed edge being pulled
+            const edgeStart = contentPoints(card, axis)[fromStart ? 0 : 2] - anchor;
+            const pulled = anchor + edgeStart * k;
+            if (reach) k = (pulled + snapOffset(side, axis, [pulled], reach) - anchor) / edgeStart;
+
+            k = clamp(k, 0.1 * base[size] / img[size], 4 * base[size] / img[size]);
+            setAxis(side, axis, anchor + (img[pos] - anchor) * k, img[size] * k);
+        }
+        showGuides(side);
+        requestUpdate();
+    });
+
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(name => {
+        el.addEventListener(name, () => {
+            if (drag) hideGuides();
+            drag = null;
+        });
+    });
+});
+
+document.getElementById('position-reset').addEventListener('click', () => {
+    const group = currentMode === 'online' ? settings : smartSettings;
+    Object.values(group[activeSide]).forEach(input => { input.value = input.defaultValue ?? 0; });
+    if (currentMode === 'online') onlinePlacement[activeSide] = newPlacement();
+    requestUpdate();
+});
+
+// ---- Auto-align: both cards at once ----
+
+function autoAlignOnline() {
+    // Natural size of each printed card, without its margin or any stretching
+    const cards = ['front', 'back'].map(side => {
+        const { base, inset } = layout[side];
+        return {
+            side, base, inset,
+            w: base.w * (1 - inset.left - inset.right),
+            h: base.h * (1 - inset.top - inset.bottom)
+        };
+    });
+
+    // Same width, as wide as looks good while leaving room above, between and below
+    const heightPerWidth = cards.reduce((sum, c) => sum + c.h / c.w, 0);
+    const width = Math.min(A4_WIDTH * 0.85, A4_HEIGHT * 0.9 / heightPerWidth);
+    const gap = (A4_HEIGHT - width * heightPerWidth) / 3;
+
+    let top = gap;
+    cards.forEach(({ side, base, inset, w, h }) => {
+        const scale = width / w;
+        setAxis(side, AXES.x, (A4_WIDTH - width) / 2 - inset.left * base.w * scale, base.w * scale);
+        setAxis(side, AXES.y, top - inset.top * base.h * scale, base.h * scale);
+        top += h * scale + gap;
+    });
+}
+
+function autoAlignSmart() {
+    const sides = ['front', 'back'].filter(hasCard);
+    // A photo already cropped to the card fills its frame edge to edge. One with a clearly
+    // different shape would look stretched that way, so it is only centered.
+    const fits = side => {
+        const { win } = layout[side];
+        const ratio = smartImages[side].width / smartImages[side].height / (win.w / win.h);
+        return ratio > 0.9 && ratio < 1.1;
+    };
+    sides.forEach(side => {
+        const p = smartSettings[side];
+        p.x.value = p.y.value = 0;
+        p.w.value = p.h.value = 100;
+        p.z.value = fits(side) ? 1 : p.z.defaultValue;
+    });
+    render(); // the zoom changes each card's base size
+    sides.filter(fits).forEach(side => {
+        const { win } = layout[side];
+        Object.values(AXES).forEach(axis => setAxis(side, axis, win[axis.pos], win[axis.size]));
+    });
+}
+
+alignBtn.addEventListener('click', () => {
+    if (renderFrame !== null) render();
+    if (currentMode === 'online') autoAlignOnline();
+    else autoAlignSmart();
+    requestUpdate();
+});
+
+// ---- Undo and redo ----
+
+// Every adjustment of one mode as text, so two states are easy to compare
+function takeSnapshot(mode) {
+    const groups = mode === 'online' ? [settings, onlinePlacement] : [smartSettings];
+    const values = groups.map(group => ['front', 'back'].map(side =>
+        Object.fromEntries(Object.entries(group[side]).map(([key, field]) => [key, field.value]))));
+    return JSON.stringify({ values, tune: tuning[mode] });
+}
+
+function applySnapshot(mode, text) {
+    const { values, tune } = JSON.parse(text);
+    const groups = mode === 'online' ? [settings, onlinePlacement] : [smartSettings];
+    groups.forEach((group, g) => ['front', 'back'].forEach((side, i) => {
+        Object.entries(values[g][i]).forEach(([key, value]) => { group[side][key].value = value; });
+    }));
+    tuning[mode] = tune;
+}
+
+const HISTORY_LIMIT = 100;
+const editHistory = {
+    online: { undo: [], redo: [], current: takeSnapshot('online') },
+    smart: { undo: [], redo: [], current: takeSnapshot('smart') }
+};
+
+function updateHistoryButtons() {
+    document.getElementById('undo-btn').disabled = editHistory[currentMode].undo.length === 0;
+    document.getElementById('redo-btn').disabled = editHistory[currentMode].redo.length === 0;
+}
+
+// Adds one step if anything changed since the last one
+function recordHistory() {
+    const h = editHistory[currentMode];
+    const now = takeSnapshot(currentMode);
+    if (now === h.current) return;
+    h.undo.push(h.current);
+    if (h.undo.length > HISTORY_LIMIT) h.undo.shift();
+    h.redo = [];
+    h.current = now;
+    updateHistoryButtons();
+}
+
+function stepHistory(from, to) {
+    if (!isReady()) return;
+    recordHistory();
+    const h = editHistory[currentMode];
+    if (h[from].length === 0) return;
+    h[to].push(h.current);
+    h.current = h[from].pop();
+    applySnapshot(currentMode, h.current);
+    syncTuneInputs();
+    hideGuides();
+    updateHistoryButtons();
+    requestUpdate();
+}
+
+const undo = () => stepHistory('undo', 'redo');
+const redo = () => stepHistory('redo', 'undo');
+
+document.getElementById('undo-btn').addEventListener('click', undo);
+document.getElementById('redo-btn').addEventListener('click', redo);
+
+// A step is saved when an action ends, so a whole drag or button hold is one undo
+['pointerup', 'pointercancel', 'click', 'change'].forEach(name => window.addEventListener(name, recordHistory));
+
+window.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (key !== 'z' && key !== 'y') return;
+    e.preventDefault();
+    if (key === 'y' || e.shiftKey) redo();
+    else undo();
+});
+
+// ---- Image tuning ----
+
+const tuneInputs = document.querySelectorAll('[data-tune]');
+const tuneBoth = document.getElementById('tune-both');
+let draftTuning = false; // low-res tuning while a slider moves, full quality once it settles
+
+const tuneSides = () => tuneBoth.checked ? ['front', 'back'] : [activeSide];
+
+function syncTuneInputs() {
+    const values = tuning[currentMode][activeSide];
+    tuneInputs.forEach(input => {
+        input.value = values[input.dataset.tune];
+        input.nextElementSibling.value = input.value;
+    });
+}
+
+tuneInputs.forEach(input => {
+    input.addEventListener('input', () => {
+        tuneSides().forEach(side => {
+            tuning[currentMode][side][input.dataset.tune] = Number(input.value);
+        });
+        input.nextElementSibling.value = input.value;
+        draftTuning = true;
+        requestUpdate();
+    });
+});
+
+document.getElementById('tune-reset').addEventListener('click', () => {
+    tuneSides().forEach(side => { tuning[currentMode][side] = newTune(); });
+    syncTuneInputs();
+    requestUpdate();
+});
+
+const tunedCache = { front: null, back: null };
+
+// Returns what to draw for a card: the untouched source, or a tuned copy of the
+// cropped area. The copy is cached, so moving and stretching stay fast.
+function getTunedSource(side, source, crop, keepPaperWhite) {
+    const tune = tuning[currentMode][side];
+    if (Object.values(tune).every(v => v === 0)) return { image: source, ...crop };
+
+    const key = JSON.stringify([tune, crop, draftTuning]);
+    const cached = tunedCache[side];
+    if (cached && cached.source === source && cached.key === key) return cached.result;
+
+    const scale = Math.min(1, (draftTuning ? 1000 : 3000) / Math.max(crop.w, crop.h));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(crop.w * scale));
+    canvas.height = Math.max(1, Math.round(crop.h * scale));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (keepPaperWhite) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    ctx.drawImage(source, crop.x, crop.y, crop.w, crop.h, 0, 0, canvas.width, canvas.height);
+
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    tunePixels(pixels, tune, keepPaperWhite ? findPaper(pixels) : null);
+    ctx.putImageData(pixels, 0, 0);
+
+    const result = { image: canvas, x: 0, y: 0, w: canvas.width, h: canvas.height };
+    tunedCache[side] = { source, key, result };
+    return result;
+}
+
+// Marks the white paper around a card (white pixels connected to the border),
+// so that tuning a PDF card doesn't tint the page around it.
+function findPaper({ data, width, height }) {
+    const paper = new Uint8Array(width * height);
+    const stack = new Int32Array(width * height);
+    let top = 0;
+    const visit = (i) => {
+        if (!paper[i] && data[i * 4] > 245 && data[i * 4 + 1] > 245 && data[i * 4 + 2] > 245) {
+            paper[i] = 1;
+            stack[top++] = i;
+        }
+    };
+    for (let x = 0; x < width; x++) { visit(x); visit((height - 1) * width + x); }
+    for (let y = 0; y < height; y++) { visit(y * width); visit(y * width + width - 1); }
+    while (top > 0) {
+        const i = stack[--top];
+        const x = i % width;
+        if (x > 0) visit(i - 1);
+        if (x < width - 1) visit(i + 1);
+        if (i >= width) visit(i - width);
+        if (i < width * (height - 1)) visit(i + width);
+    }
+    return paper;
+}
+
+function tunePixels({ data, width, height }, tune, skip) {
+    const gamma = Math.pow(2, -tune.brightness / 100);
+    const contrast = tune.contrast < 0 ? 1 + tune.contrast / 200 : 1 + tune.contrast / 100;
+    const saturation = 1 + tune.saturation / 100;
+    const warmth = tune.warmth / 100 * 0.2;
+    const sharpness = tune.sharpness / 100 * 2;
+
+    // Per-channel curves
+    const curve = (gain) => Float32Array.from({ length: 256 }, (_, v) => {
+        const lit = 255 * Math.pow(Math.min(1, v / 255 * gain), gamma);
+        return clamp((lit - 128) * contrast + 128, 0, 255);
+    });
+    const red = curve(1 + warmth), green = curve(1), blue = curve(1 - warmth);
+
+    // Original brightness of each pixel, used to find edges for sharpening
+    let luma = null;
+    if (sharpness > 0) {
+        luma = new Uint8Array(width * height);
+        for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+            luma[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        }
+    }
+    const radius = Math.max(1, Math.round(width / 1200));
+
+    for (let y = 0, i = 0; y < height; y++) {
+        const up = Math.max(0, y - radius) * width;
+        const down = Math.min(height - 1, y + radius) * width;
+        for (let x = 0; x < width; x++, i++) {
+            if (skip && skip[i]) continue;
+            const p = i * 4;
+            const r = red[data[p]], g = green[data[p + 1]], b = blue[data[p + 2]];
+            const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+            let detail = 0;
+            if (luma) {
+                const left = Math.max(0, x - radius), right = Math.min(width - 1, x + radius);
+                const around = luma[up + x] + luma[down + x] + luma[y * width + left] + luma[y * width + right];
+                detail = (luma[i] - around / 4) * sharpness;
+            }
+            // Uint8ClampedArray clamps to 0-255 for us
+            data[p] = gray + (r - gray) * saturation + detail;
+            data[p + 1] = gray + (g - gray) * saturation + detail;
+            data[p + 2] = gray + (b - gray) * saturation + detail;
+        }
+    }
+}
+
+function loadSmartImage(file, side) {
+    if (!file.type.startsWith('image/')) {
+        alert('Please choose an image file.');
+        return;
+    }
     const reader = new FileReader();
-    reader.onload = (e) => {
+    reader.onload = () => {
         const img = new Image();
         img.onload = () => {
-            if (type === 'front') {
-                smartFrontImg = img;
-                document.getElementById('drop-zone-front').classList.add('has-image');
-                document.getElementById('front-label').innerText = 'Front Image Ready';
-            } else {
-                smartBackImg = img;
-                document.getElementById('drop-zone-back').classList.add('has-image');
-                document.getElementById('back-label').innerText = 'Back Image Ready';
-            }
-            checkSmartReady();
+            smartImages[side] = img;
+            activeSide = side;
+            refreshUI();
         };
-        img.src = e.target.result;
+        img.onerror = () => alert('This image could not be opened. Try a JPG or PNG.');
+        img.src = reader.result;
     };
     reader.readAsDataURL(file);
 }
 
-async function checkSmartReady() {
-    if (smartFrontImg && smartBackImg) {
-        // Both images ready, process them
-        smartModeUpload.style.display = 'none';
-        statusContainer.style.display = 'block';
-        controlsPanel.style.display = 'none';
-        smartControlsPanel.style.display = 'none';
-        previewContainer.style.display = 'none';
-        emptyState.style.display = 'none';
-        statusText.innerText = 'Creating A4 Document...';
+let pdfRun = 0;
 
-        await new Promise(r => setTimeout(r, 100)); // allow UI update
-        
-        drawSmartImages();
-        
-        previewContainer.style.display = 'flex';
-        smartControlsPanel.style.display = 'flex';
-        actionPanel.style.display = 'flex';
-        
-        await optimizeAndGenerateBlob();
-        statusContainer.style.display = 'none';
-        smartModeUpload.style.display = 'flex'; // Bring back
+async function loadPdf(file) {
+    if (file.type !== 'application/pdf') {
+        alert('Please choose a PDF file.');
+        return;
     }
-}
-
-async function processPDF(file) {
+    const run = ++pdfRun;
+    setStatus('Reading PDF…');
     try {
-        // UI Updates
-        dropZoneOnline.style.display = 'none';
-        statusContainer.style.display = 'block';
-        controlsPanel.style.display = 'none';
-        previewContainer.style.display = 'none';
-        emptyState.style.display = 'none';
-        statusText.innerText = 'Reading PDF...';
-
-        const arrayBuffer = await file.arrayBuffer();
-        
-        // Load PDF
-        const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
-        const pdf = await loadingTask.promise;
-        
-        // Get first page
-        statusText.innerText = 'Rendering PDF Page...';
+        const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
         const page = await pdf.getPage(1);
-        
-        // Render at a high scale for quality (approx 300 DPI)
-        // Standard A4 width is 8.27 inches * 72 points/inch = ~595 points
-        // 300 DPI / 72 = 4.16 scale
-        const scale = 5.0; 
-        const viewport = page.getViewport({ scale: scale });
-        
-        const tempCanvas = document.createElement('canvas');
-        const context = tempCanvas.getContext('2d');
-        tempCanvas.width = viewport.width;
-        tempCanvas.height = viewport.height;
-        
-        const renderContext = {
-            canvasContext: context,
-            viewport: viewport
-        };
-        await page.render(renderContext).promise;
 
-        cachedSourceCanvas = tempCanvas;
+        // 5x scale is about 360 DPI on A4
+        const viewport = page.getViewport({ scale: 5.0 });
+        const canvas = document.createElement('canvas');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
 
-        // Process images
-        statusText.innerText = 'Processing and Cropping Images...';
-        drawCroppedImages(cachedSourceCanvas);
-        
-        previewContainer.style.display = 'flex';
-        controlsPanel.style.display = 'flex';
-        actionPanel.style.display = 'flex';
-        
-        await optimizeAndGenerateBlob();
-        statusContainer.style.display = 'none';
-        dropZoneOnline.style.display = 'block'; // Bring back upload block at top
-
+        if (run !== pdfRun) return; // another PDF was chosen meanwhile
+        cachedSourceCanvas = canvas;
+        pdfName = file.name;
     } catch (error) {
         console.error(error);
-        alert('An error occurred while processing the PDF.');
-        resetUI();
+        if (run !== pdfRun) return;
+        alert('This PDF could not be opened.');
     }
+    refreshUI();
 }
 
-function drawCroppedImages(sourceCanvas) {
-    // A4 dimensions at 300 DPI
-    const A4_WIDTH = 2480;
-    const A4_HEIGHT = 3508;
-    
-    renderCanvas.width = A4_WIDTH;
-    renderCanvas.height = A4_HEIGHT;
-    const ctx = renderCanvas.getContext('2d');
-    
-    // Fill white background
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, A4_WIDTH, A4_HEIGHT);
-    
+const noMargins = { left: 0, top: 0, right: 0, bottom: 0 };
+const marginCache = { front: null, back: null };
+
+// Measures the white paper around the printed card in a crop, so that the outline,
+// handles and guides follow the card's own border
+function findMargins(side, source, crop) {
+    const key = JSON.stringify(crop);
+    const cached = marginCache[side];
+    if (cached && cached.source === source && cached.key === key) return cached.margins;
+
+    let margins = noMargins;
+    const w = Math.round(crop.w), h = Math.round(crop.h);
+    if (w > 0 && h > 0) {
+        const { data } = source.getContext('2d').getImageData(Math.round(crop.x), Math.round(crop.y), w, h);
+        const columns = new Uint32Array(w), rows = new Uint32Array(h);
+        for (let y = 0, p = 0; y < h; y++) {
+            for (let x = 0; x < w; x++, p += 4) {
+                const printed = data[p + 3] > 0 && Math.min(data[p], data[p + 1], data[p + 2]) < 235;
+                if (printed) { columns[x]++; rows[y]++; }
+            }
+        }
+        // Ignore specks: a line counts once 1% of it is printed
+        const inColumn = n => n > h * 0.01, inRow = n => n > w * 0.01;
+        const left = columns.findIndex(inColumn), top = rows.findIndex(inRow);
+        if (left >= 0 && top >= 0) {
+            margins = {
+                left: left / w,
+                top: top / h,
+                right: 1 - (columns.findLastIndex(inColumn) + 1) / w,
+                bottom: 1 - (rows.findLastIndex(inRow) + 1) / h
+            };
+        }
+    }
+    marginCache[side] = { source, key, margins };
+    return margins;
+}
+
+function drawCroppedImages(ctx, sourceCanvas) {
     // Get crop parameters (convert percentage to pixels)
     const getCropRect = (settingsObj) => {
         return {
@@ -389,58 +932,47 @@ function drawCroppedImages(sourceCanvas) {
     const drawFrontY = topMargin;
     const drawBackY = drawFrontY + targetFrontHeight + gap;
 
-    // Draw Front Image (Top)
-    ctx.drawImage(
-        sourceCanvas,
-        frontRect.x, frontRect.y, frontRect.w, frontRect.h,
-        drawFrontX, drawFrontY, targetFrontWidth, targetFrontHeight
-    );
-    
-    // Draw Back Image (Bottom)
-    ctx.drawImage(
-        sourceCanvas,
-        backRect.x, backRect.y, backRect.w, backRect.h,
-        drawBackX, drawBackY, targetBackWidth, targetBackHeight
-    );
+    const page = { x: 0, y: 0, w: A4_WIDTH, h: A4_HEIGHT };
+    const drawCard = (side, crop, base) => {
+        const img = placeRect(base, onlinePlacement[side]);
+        const src = getTunedSource(side, sourceCanvas, crop, true);
+        ctx.drawImage(src.image, src.x, src.y, src.w, src.h, img.x, img.y, img.w, img.h);
+        layout[side] = { win: page, base, img, inset: findMargins(side, sourceCanvas, crop) };
+    };
 
-    // Update Preview UI immediately
-    const previewCtx = previewCanvas.getContext('2d');
-    previewCanvas.width = A4_WIDTH / 4;
-    previewCanvas.height = A4_HEIGHT / 4;
-    previewCtx.drawImage(renderCanvas, 0, 0, previewCanvas.width, previewCanvas.height);
+    // The crops include white paper that overlaps the other card. Multiply keeps
+    // that paper from covering the other card when one is moved or stretched.
+    ctx.globalCompositeOperation = 'multiply';
+    drawCard('front', frontRect, { x: drawFrontX, y: drawFrontY, w: targetFrontWidth, h: targetFrontHeight });
+    drawCard('back', backRect, { x: drawBackX, y: drawBackY, w: targetBackWidth, h: targetBackHeight });
+    ctx.globalCompositeOperation = 'source-over';
 }
 
-function drawSmartImages() {
-    // A4 dimensions at 300 DPI
-    const A4_WIDTH = 2480;
-    const A4_HEIGHT = 3508;
-    
-    renderCanvas.width = A4_WIDTH;
-    renderCanvas.height = A4_HEIGHT;
-    const ctx = renderCanvas.getContext('2d');
-    
-    // 1. Canvas as black background
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, A4_WIDTH, A4_HEIGHT);
-    
-    // 2. New A4 size page full white background
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, A4_WIDTH, A4_HEIGHT);
-    
-    // Define the precise windows (Top and Bottom)
-    // Standard NID aspect ratio ~ 1.585
-    const windowWidth = A4_WIDTH * 0.88; // Take up 88% of A4 width
-    const windowHeight = windowWidth / 1.585; 
-    
-    const gap = 160; // 2x space between the 2 images
-    const windowX = (A4_WIDTH - windowWidth) / 2;
-    const window1Y = 150; // Top margin
-    const window2Y = window1Y + windowHeight + gap;
-    
-    const cornerRadius = 80; // Curved borders (increased radius)
+// The two rounded windows on the page (standard card ratio, 88% of the page width)
+function smartFrames() {
+    const w = A4_WIDTH * 0.88;
+    const h = w / 1.585;
+    const x = (A4_WIDTH - w) / 2;
+    const top = 150;
+    const gap = 160;
+    return { front: { x, y: top, w, h }, back: { x, y: top + h + gap, w, h } };
+}
+
+// Place the photo upload boxes exactly over those windows
+Object.entries(smartFrames()).forEach(([side, frame]) => {
+    const box = document.querySelector(`.upload-box[data-pick="${side}"]`);
+    box.style.left = `${frame.x / A4_WIDTH * 100}%`;
+    box.style.top = `${frame.y / A4_HEIGHT * 100}%`;
+    box.style.width = `${frame.w / A4_WIDTH * 100}%`;
+    box.style.height = `${frame.h / A4_HEIGHT * 100}%`;
+});
+
+function drawSmartImages(ctx) {
+    const cornerRadius = 80;
     
     // Helper to draw the curved window, fill it black, and fit the image inside
-    function drawRoundedWindowAndImage(img, wx, wy, ww, wh, radius, settings) {
+    function drawRoundedWindowAndImage(side, img, wx, wy, ww, wh, radius) {
+        const settings = smartSettings[side];
         ctx.save();
         
         // Create rounded path
@@ -479,19 +1011,17 @@ function drawSmartImages() {
         }
         
         // Apply the dynamic zoom factor
-        const zoom = parseFloat(settings.z.value);
+        const zoom = Math.max(num(settings.z.value, 1), 0.05);
         dw = dw * zoom;
         dh = dh * zoom;
         
-        // Retrieve X and Y offsets
-        const offsetX = parseFloat(settings.x.value);
-        const offsetY = parseFloat(settings.y.value);
+        // Center the scaled image inside the window, applying user offsets and stretch
+        const base = { x: wx + (ww - dw) / 2, y: wy + (wh - dh) / 2, w: dw, h: dh };
+        const rect = placeRect(base, settings);
+        layout[side] = { win: { x: wx, y: wy, w: ww, h: wh }, base, img: rect, inset: noMargins };
         
-        // Center the scaled image inside the window, applying user offsets
-        const dx = wx + (ww - dw) / 2 + offsetX;
-        const dy = wy + (wh - dh) / 2 + offsetY;
-        
-        ctx.drawImage(img, dx, dy, dw, dh);
+        const src = getTunedSource(side, img, { x: 0, y: 0, w: img.width, h: img.height }, false);
+        ctx.drawImage(src.image, src.x, src.y, src.w, src.h, rect.x, rect.y, rect.w, rect.h);
         
         ctx.restore();
         
@@ -513,22 +1043,30 @@ function drawSmartImages() {
         ctx.stroke();
     }
     
-    // 3. Fit the front image into the top window
-    drawRoundedWindowAndImage(smartFrontImg, windowX, window1Y, windowWidth, windowHeight, cornerRadius, smartSettings.front);
-    
-    // 4. Fit the back image into the bottom window
-    drawRoundedWindowAndImage(smartBackImg, windowX, window2Y, windowWidth, windowHeight, cornerRadius, smartSettings.back);
-
-    // Update Preview UI immediately
-    const previewCtx = previewCanvas.getContext('2d');
-    previewCanvas.width = A4_WIDTH / 4;
-    previewCanvas.height = A4_HEIGHT / 4;
-    previewCtx.drawImage(renderCanvas, 0, 0, previewCanvas.width, previewCanvas.height);
+    Object.entries(smartFrames()).forEach(([side, { x, y, w, h }]) => {
+        const img = smartImages[side];
+        if (img) drawRoundedWindowAndImage(side, img, x, y, w, h, cornerRadius);
+    });
 }
 
-async function optimizeAndGenerateBlob(quiet = false) {
-    if (!quiet) {
-        statusText.innerText = 'Optimizing Image Size (Target 800KB - 1MB)...';
+// Browsers save JPEGs without a print size, so other programs have to guess one.
+// Stamping 300 DPI makes 2480 x 3508 pixels exactly A4 (210 x 297 mm) everywhere.
+async function withPrintSize(blob) {
+    const jpeg = new Uint8Array(await blob.arrayBuffer());
+    const jfif = [0xFF, 0xE0, 0, 16, 0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 1, 300 >> 8, 300 & 255, 300 >> 8, 300 & 255, 0, 0];
+    const hasJfif = jfif.slice(0, 2).concat(jfif.slice(4, 9)).every((b, i) => jpeg[i < 2 ? i + 2 : i + 4] === b);
+    // Replace the browser's own header if there is one, otherwise add it after the start marker
+    const rest = hasJfif ? 4 + (jpeg[4] << 8 | jpeg[5]) : 2;
+    return new Blob([jpeg.subarray(0, 2), new Uint8Array(jfif), jpeg.subarray(rest)], { type: 'image/jpeg' });
+}
+
+async function optimizeAndGenerateBlob() {
+    clearTimeout(debounceTimer);
+    const run = ++outputVersion;
+    outputDirty = true;
+    if (draftTuning) {
+        draftTuning = false;
+        render();
     }
     
     // Binary search for quality
@@ -542,6 +1080,7 @@ async function optimizeAndGenerateBlob(quiet = false) {
 
     while (iterations < 10) {
         const blob = await new Promise(resolve => renderCanvas.toBlob(resolve, 'image/jpeg', currentQ));
+        if (run !== outputVersion) return; // the preview changed meanwhile, a newer run takes over
         const size = blob.size;
         
         bestBlob = blob; // Keep latest as fallback
@@ -559,20 +1098,25 @@ async function optimizeAndGenerateBlob(quiet = false) {
         iterations++;
     }
 
-    finalJpegBlob = bestBlob;
-    const sizeKB = (finalJpegBlob.size / 1024).toFixed(1);
-    
-    sizeInfo.innerText = `Final Size: ${sizeKB} KB (Quality: ${Math.round(currentQ * 100)}%)`;
-    
-    if (finalJpegBlob.size < TARGET_MIN || finalJpegBlob.size > TARGET_MAX) {
-        sizeInfo.innerText += ` - Note: Hard to hit exact target with this source image.`;
-        sizeInfo.style.color = '#fbbf24'; // Warning color
-    } else {
-        sizeInfo.style.color = '#34d399'; // Success color
-    }
+    const stamped = await withPrintSize(bestBlob);
+    if (run !== outputVersion) return;
+    finalJpegBlob = stamped;
+    outputDirty = false;
+    const size = finalJpegBlob.size;
+    const summary = `${Math.round(size / 1024)} KB, quality ${Math.round(currentQ * 100)}%`;
+    if (size < TARGET_MIN) setStatus(`${summary}\nBelow the 800 KB target`, true);
+    else if (size > TARGET_MAX) setStatus(`${summary}\nAbove the 1000 KB target`, true);
+    else setStatus(summary);
 }
 
-downloadBtn.addEventListener('click', () => {
+downloadBtn.addEventListener('click', async () => {
+    // Make sure the very latest adjustments are in the saved file
+    downloadBtn.disabled = true;
+    while (outputDirty) {
+        if (renderFrame !== null) render();
+        await optimizeAndGenerateBlob();
+    }
+    downloadBtn.disabled = !isComplete();
     if (!finalJpegBlob) return;
     const url = URL.createObjectURL(finalJpegBlob);
     const a = document.createElement('a');
@@ -584,19 +1128,4 @@ downloadBtn.addEventListener('click', () => {
     URL.revokeObjectURL(url);
 });
 
-function resetUI() {
-    if (currentMode === 'online') {
-        dropZoneOnline.style.display = 'block';
-        smartModeUpload.style.display = 'none';
-    } else {
-        dropZoneOnline.style.display = 'none';
-        smartModeUpload.style.display = 'flex';
-    }
-    
-    statusContainer.style.display = 'none';
-    controlsPanel.style.display = 'none';
-    smartControlsPanel.style.display = 'none';
-    previewContainer.style.display = 'none';
-    actionPanel.style.display = 'none';
-    emptyState.style.display = 'flex';
-}
+refreshUI();

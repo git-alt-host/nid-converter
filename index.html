@@ -4,9 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>NID Converter Pro</title>
-    <!-- Modern premium font -->
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <title>NID Converter</title>
     <link rel="stylesheet" href="style.css">
     <!-- PDF.js library -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -16,347 +14,129 @@
 </head>
 
 <body>
-    <div class="app-layout">
-        <!-- Sidebar Controls -->
-        <aside class="sidebar">
-            <header>
-                <div class="brand">
-                    <div class="logo-box"></div>
-                    <div>
-                        <h1>NID Studio</h1>
-                        <p id="size-info">Pro A4 Conversion</p>
+    <aside class="sidebar">
+        <header>
+            <h1>NID Converter</h1>
+            <div class="segmented" id="mode-switch" role="group" aria-label="Card type">
+                <button data-mode="online">Online card</button>
+                <button data-mode="smart">Smart card</button>
+            </div>
+        </header>
+
+        <!-- Inactive until a card is loaded -->
+        <div class="controls" id="controls">
+            <section>
+                <div class="section-head">
+                    <div class="tabs" id="side-switch" role="group" aria-label="Card side">
+                        <button data-side="front">Front</button>
+                        <button data-side="back">Back</button>
                     </div>
-                </div>
-                <div class="header-actions" id="action-panel" style="display: none;">
-                    <button id="download-btn" class="header-dl-btn" title="Download A4">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none"
-                            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                            <polyline points="7 10 12 15 17 10"></polyline>
-                            <line x1="12" y1="15" x2="12" y2="3"></line>
-                        </svg>
-                        Save
+                    <button class="icon-btn" id="undo-btn" aria-label="Undo" title="Undo (Ctrl+Z)" disabled>
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3 L2.5 6.5 L6 10 M3 6.5 H9.5 A3.5 3.5 0 0 1 9.5 13.5 H6"/></svg>
                     </button>
+                    <button class="icon-btn" id="redo-btn" aria-label="Redo" title="Redo (Ctrl+Y)" disabled>
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 L13.5 6.5 L10 10 M13 6.5 H6.5 A3.5 3.5 0 0 0 6.5 13.5 H10"/></svg>
+                    </button>
+                    <button class="text-btn" id="position-reset">Reset</button>
                 </div>
-            </header>
+                <!-- Number fields are added next to the pad in main.js -->
+                <div id="fields">
+                    <div class="pad" id="move-pad" role="group" aria-label="Move the card">
+                        <button data-x="0" data-y="-1" class="up" aria-label="Move up" title="Move up"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 3 L10.5 9 H1.5 Z"/></svg></button>
+                        <button data-x="-1" data-y="0" class="left" aria-label="Move left" title="Move left"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 3 L10.5 9 H1.5 Z"/></svg></button>
+                        <button data-x="1" data-y="0" class="right" aria-label="Move right" title="Move right"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 3 L10.5 9 H1.5 Z"/></svg></button>
+                        <button data-x="0" data-y="1" class="down" aria-label="Move down" title="Move down"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 3 L10.5 9 H1.5 Z"/></svg></button>
+                        <span>Move</span>
+                    </div>
+                </div>
+            </section>
 
-            <!-- Online Mode Upload -->
-            <div class="drop-zone" id="drop-zone-online">
-                <div class="drop-zone-content">
-                    <svg class="upload-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
-                        stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                        <polyline points="17 8 12 3 7 8"></polyline>
-                        <line x1="12" y1="3" x2="12" y2="15"></line>
-                    </svg>
-                    <p>Upload NID PDF</p>
-                    <span>Drag & drop or click</span>
+            <section>
+                <div class="section-head">
+                    <h2>Image tuning</h2>
+                    <button class="text-btn" id="tune-reset">Reset</button>
                 </div>
-                <input type="file" id="file-input-online" accept="application/pdf" hidden>
+                <label class="tune-row">
+                    <span>Brightness</span>
+                    <input type="range" data-tune="brightness" min="-100" max="100" value="0">
+                    <output>0</output>
+                </label>
+                <label class="tune-row">
+                    <span>Contrast</span>
+                    <input type="range" data-tune="contrast" min="-100" max="100" value="0">
+                    <output>0</output>
+                </label>
+                <label class="tune-row">
+                    <span>Color</span>
+                    <input type="range" data-tune="saturation" min="-100" max="100" value="0">
+                    <output>0</output>
+                </label>
+                <label class="tune-row">
+                    <span>Warmth</span>
+                    <input type="range" data-tune="warmth" min="-100" max="100" value="0">
+                    <output>0</output>
+                </label>
+                <label class="tune-row">
+                    <span>Sharpness</span>
+                    <input type="range" data-tune="sharpness" min="0" max="100" value="0">
+                    <output>0</output>
+                </label>
+                <label class="check-row">
+                    <input type="checkbox" id="tune-both" checked>
+                    Apply to both sides
+                </label>
+            </section>
+        </div>
+
+        <footer>
+            <p id="size-info" aria-live="polite"></p>
+            <button id="download-btn" class="primary-btn" disabled>Save A4 image</button>
+        </footer>
+    </aside>
+
+    <main class="workspace">
+        <div class="page">
+            <div class="page-bar">
+                <span id="page-label"></span>
+                <button class="text-btn" id="align-btn">Auto-align</button>
+                <button class="text-btn" data-pick="pdf">Replace PDF</button>
+                <button class="text-btn" data-pick="front">Replace front</button>
+                <button class="text-btn" data-pick="back">Replace back</button>
+                <button class="text-btn" id="clear-btn">Clear</button>
             </div>
 
-            <!-- Smart Mode Upload -->
-            <div id="smart-mode-upload"
-                style="display: none; flex-direction: column; gap: 1rem; margin-bottom: clamp(0.75rem, 2vh, 1.5rem);">
-                <div class="drop-zone smart-zone" id="drop-zone-front">
-                    <div class="drop-zone-content">
-                        <svg class="upload-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
-                            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
-                            <circle cx="8.5" cy="8.5" r="1.5"></circle>
-                            <polyline points="21 15 16 10 5 21"></polyline>
-                        </svg>
-                        <p id="front-label">Upload Front Image</p>
-                    </div>
-                    <input type="file" id="file-input-front" accept="image/*" hidden>
+            <div class="stage" id="stage">
+                <canvas id="preview-canvas"></canvas>
+
+                <div class="card-box" data-side="front" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
+                    <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
                 </div>
-                <div class="drop-zone smart-zone" id="drop-zone-back">
-                    <div class="drop-zone-content">
-                        <svg class="upload-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
-                            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
-                            <circle cx="8.5" cy="8.5" r="1.5"></circle>
-                            <polyline points="21 15 16 10 5 21"></polyline>
-                        </svg>
-                        <p id="back-label">Upload Back Image</p>
-                    </div>
-                    <input type="file" id="file-input-back" accept="image/*" hidden>
+                <div class="card-box" data-side="back" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
+                    <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
                 </div>
+
+                <button class="upload-box" data-pick="pdf">
+                    <strong>NID PDF</strong>
+                    <span>Drop the file here, or click to choose</span>
+                </button>
+                <button class="upload-box" data-pick="front">
+                    <strong>Front image</strong>
+                    <span>Drop the photo here, or click to choose</span>
+                </button>
+                <button class="upload-box" data-pick="back">
+                    <strong>Back image</strong>
+                    <span>Drop the photo here, or click to choose</span>
+                </button>
             </div>
+        </div>
+    </main>
 
-            <div class="processing-status" id="status-container" style="display: none;">
-                <div class="loader"></div>
-                <p id="status-text">Processing your document...</p>
-            </div>
-
-            <div class="controls-panel" id="controls-panel" style="display: none;">
-                <div class="card-controls">
-                    <div class="controls-header">
-                        <div class="indicator blue"></div>
-                        <h3>Front Image</h3>
-                    </div>
-
-                    <div class="gamepad-container">
-                        <!-- Position D-Pad -->
-                        <div class="d-pad-section">
-                            <span class="pad-label">Position</span>
-                            <div class="d-pad">
-                                <button class="d-btn up" onpointerdown="startAdjusting('front-y', -0.1)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Up">▲</button>
-                                <button class="d-btn left" onpointerdown="startAdjusting('front-x', -0.1)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Left">◄</button>
-                                <div class="d-btn center"></div>
-                                <button class="d-btn right" onpointerdown="startAdjusting('front-x', 0.1)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Right">►</button>
-                                <button class="d-btn down" onpointerdown="startAdjusting('front-y', 0.1)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Down">▼</button>
-                            </div>
-                        </div>
-
-                        <!-- Size Controls -->
-                        <div class="size-section">
-                            <div class="size-group">
-                                <span>Width</span>
-                                <div class="btn-group">
-                                    <button class="s-btn" onpointerdown="startAdjusting('front-w', -0.1)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">-</button>
-                                    <button class="s-btn" onpointerdown="startAdjusting('front-w', 0.1)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">+</button>
-                                </div>
-                            </div>
-                            <div class="size-group">
-                                <span>Height</span>
-                                <div class="btn-group">
-                                    <button class="s-btn" onpointerdown="startAdjusting('front-h', -0.1)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">-</button>
-                                    <button class="s-btn" onpointerdown="startAdjusting('front-h', 0.1)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">+</button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="compact-inputs">
-                        <label>X: <input type="number" id="front-x" value="8.5" step="0.1"></label>
-                        <label>Y: <input type="number" id="front-y" value="3.5" step="0.1"></label>
-                        <label>W: <input type="number" id="front-w" value="40.5" step="0.1"></label>
-                        <label>H: <input type="number" id="front-h" value="24" step="0.1"></label>
-                    </div>
-                </div>
-
-                <div class="card-controls">
-                    <div class="controls-header">
-                        <div class="indicator purple"></div>
-                        <h3>Back Image</h3>
-                    </div>
-
-                    <div class="gamepad-container">
-                        <!-- Position D-Pad -->
-                        <div class="d-pad-section">
-                            <span class="pad-label">Position</span>
-                            <div class="d-pad">
-                                <button class="d-btn up" onpointerdown="startAdjusting('back-y', -0.1)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Up">▲</button>
-                                <button class="d-btn left" onpointerdown="startAdjusting('back-x', -0.1)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Left">◄</button>
-                                <div class="d-btn center"></div>
-                                <button class="d-btn right" onpointerdown="startAdjusting('back-x', 0.1)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Right">►</button>
-                                <button class="d-btn down" onpointerdown="startAdjusting('back-y', 0.1)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Down">▼</button>
-                            </div>
-                        </div>
-
-                        <!-- Size Controls -->
-                        <div class="size-section">
-                            <div class="size-group">
-                                <span>Width</span>
-                                <div class="btn-group">
-                                    <button class="s-btn" onpointerdown="startAdjusting('back-w', -0.1)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">-</button>
-                                    <button class="s-btn" onpointerdown="startAdjusting('back-w', 0.1)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">+</button>
-                                </div>
-                            </div>
-                            <div class="size-group">
-                                <span>Height</span>
-                                <div class="btn-group">
-                                    <button class="s-btn" onpointerdown="startAdjusting('back-h', -0.1)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">-</button>
-                                    <button class="s-btn" onpointerdown="startAdjusting('back-h', 0.1)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">+</button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="compact-inputs">
-                        <label>X: <input type="number" id="back-x" value="49" step="0.1"></label>
-                        <label>Y: <input type="number" id="back-y" value="3.5" step="0.1"></label>
-                        <label>W: <input type="number" id="back-w" value="41.5" step="0.1"></label>
-                        <label>H: <input type="number" id="back-h" value="24" step="0.1"></label>
-                    </div>
-                </div>
-
-            </div>
-
-            <div class="controls-panel" id="smart-controls-panel" style="display: none;">
-                <div class="card-controls">
-                    <div class="controls-header">
-                        <div class="indicator blue"></div>
-                        <h3>Front Image Pan/Zoom</h3>
-                    </div>
-
-                    <div class="gamepad-container">
-                        <div class="d-pad-section">
-                            <span class="pad-label">Pan</span>
-                            <div class="d-pad">
-                                <button class="d-btn up" onpointerdown="startAdjusting('smart-front-y', -10)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Up">▲</button>
-                                <button class="d-btn left" onpointerdown="startAdjusting('smart-front-x', -10)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Left">◄</button>
-                                <div class="d-btn center"></div>
-                                <button class="d-btn right" onpointerdown="startAdjusting('smart-front-x', 10)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Right">►</button>
-                                <button class="d-btn down" onpointerdown="startAdjusting('smart-front-y', 10)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Down">▼</button>
-                            </div>
-                        </div>
-
-                        <div class="size-section">
-                            <div class="size-group">
-                                <span>Zoom</span>
-                                <div class="btn-group">
-                                    <button class="s-btn" onpointerdown="startAdjusting('smart-front-z', -0.01)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">-</button>
-                                    <button class="s-btn" onpointerdown="startAdjusting('smart-front-z', 0.01)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">+</button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="compact-inputs" style="grid-template-columns: repeat(3, 1fr);">
-                        <label>X: <input type="number" id="smart-front-x" value="0" step="1"></label>
-                        <label>Y: <input type="number" id="smart-front-y" value="0" step="1"></label>
-                        <label>Zoom: <input type="number" id="smart-front-z" value="1.04" step="0.01"></label>
-                    </div>
-                </div>
-
-                <div class="card-controls">
-                    <div class="controls-header">
-                        <div class="indicator purple"></div>
-                        <h3>Back Image Pan/Zoom</h3>
-                    </div>
-
-                    <div class="gamepad-container">
-                        <div class="d-pad-section">
-                            <span class="pad-label">Pan</span>
-                            <div class="d-pad">
-                                <button class="d-btn up" onpointerdown="startAdjusting('smart-back-y', -10)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Up">▲</button>
-                                <button class="d-btn left" onpointerdown="startAdjusting('smart-back-x', -10)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Left">◄</button>
-                                <div class="d-btn center"></div>
-                                <button class="d-btn right" onpointerdown="startAdjusting('smart-back-x', 10)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Right">►</button>
-                                <button class="d-btn down" onpointerdown="startAdjusting('smart-back-y', 10)"
-                                    onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()"
-                                    title="Move Down">▼</button>
-                            </div>
-                        </div>
-
-                        <div class="size-section">
-                            <div class="size-group">
-                                <span>Zoom</span>
-                                <div class="btn-group">
-                                    <button class="s-btn" onpointerdown="startAdjusting('smart-back-z', -0.01)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">-</button>
-                                    <button class="s-btn" onpointerdown="startAdjusting('smart-back-z', 0.01)"
-                                        onpointerup="stopAdjusting()" onpointerleave="stopAdjusting()">+</button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="compact-inputs" style="grid-template-columns: repeat(3, 1fr);">
-                        <label>X: <input type="number" id="smart-back-x" value="0" step="1"></label>
-                        <label>Y: <input type="number" id="smart-back-y" value="0" step="1"></label>
-                        <label>Zoom: <input type="number" id="smart-back-z" value="1.04" step="0.01"></label>
-                    </div>
-                </div>
-            </div>
-        </aside>
-
-        <!-- Main Preview Area -->
-        <main class="preview-area">
-            <div class="empty-state" id="empty-state">
-                <div class="empty-content">
-                    <svg class="preview-icon" xmlns="http://www.w3.org/2000/svg" width="64" height="64"
-                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"
-                        stroke-linejoin="round">
-                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
-                        <circle cx="8.5" cy="8.5" r="1.5"></circle>
-                        <polyline points="21 15 16 10 5 21"></polyline>
-                    </svg>
-                    <h2>Live Preview</h2>
-                    <p>Upload a PDF to start fine-tuning.</p>
-                </div>
-            </div>
-
-            <div class="preview-container" id="preview-container" style="display: none;">
-                <div class="canvas-wrapper">
-                    <canvas id="preview-canvas"></canvas>
-                </div>
-            </div>
-        </main>
-    </div>
+    <input type="file" id="file-input-pdf" accept="application/pdf" hidden>
+    <input type="file" id="file-input-front" accept="image/*" hidden>
+    <input type="file" id="file-input-back" accept="image/*" hidden>
 
     <!-- Hidden canvas for actual high-res rendering -->
-    <canvas id="render-canvas" style="display: none;"></canvas>
-
-    <!-- Floating Navigation Bar -->
-    <nav class="floating-nav">
-        <a href="#" class="floating-tab active" id="tab-online">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="10"></circle>
-                <line x1="2" y1="12" x2="22" y2="12"></line>
-                <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z">
-                </path>
-            </svg>
-            Online Card
-        </a>
-        <a href="#" class="floating-tab" id="tab-smart">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 2v4"></path>
-                <path d="M12 18v4"></path>
-                <path d="M4.93 4.93l2.83 2.83"></path>
-                <path d="M16.24 16.24l2.83 2.83"></path>
-                <path d="M2 12h4"></path>
-                <path d="M18 12h4"></path>
-                <path d="M4.93 19.07l2.83-2.83"></path>
-                <path d="M16.24 7.76l2.83-2.83"></path>
-            </svg>
-            Smart Card
-        </a>
-    </nav>
+    <canvas id="render-canvas" hidden></canvas>
 
     <script src="main.js"></script>
 </body>
