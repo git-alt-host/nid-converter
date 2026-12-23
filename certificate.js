@@ -16,6 +16,7 @@ function cleanScan(scan) {
     const pixels = ctx.getImageData(0, 0, width, height);
 
     evenLighting(pixels);
+    const folds = liftFolds(pixels);
     const grid = inkGrid(pixels);
     const erase = new Uint8Array(grid.ink.length);
     markScanEdges(grid, erase);
@@ -23,10 +24,12 @@ function cleanScan(scan) {
     const removed = markSmudges(grid, erase, inkLevel);
     eraseCells(pixels, grid, erase);
     deepenInk(pixels, inkLevel);
+    blackenText(pixels);
+    enrichColors(pixels, 1.45);
     sharpen(pixels, 0.3);
 
     ctx.putImageData(pixels, 0, 0);
-    return { canvas, removed };
+    return { canvas, removed: removed || folds > 0 };
 }
 
 // ---- Lighting and paper color ----
@@ -135,6 +138,161 @@ function evenLighting({ data, width, height }) {
             }
         }
     });
+}
+
+// ---- Folds and shadow lines across the page ----
+
+// Finds lines that run from one end of the scan to the other, nearly upright or level:
+// folds, creases and the shadow of a paper edge. Printed boxes, rules and underlines end
+// before the paper does, so they don't count. Returns { upright, middle, slope } in cells,
+// where a line is at middle + slope * (distance along the page from its center).
+function findFolds({ cols, rows, ink }) {
+    const folds = [];
+    [true, false].forEach(upright => {
+        const across = upright ? cols : rows, along = upright ? rows : cols;
+        const at = upright ? (u, v) => ink[v * cols + u] : (u, v) => ink[u * cols + v];
+        const value = (u, v) => u < 0 || u >= across ? 1 : at(u, v);
+
+        // Spots that are darker than what lies on both sides of them
+        const steps = Math.floor(along / 2);
+        const ridge = new Uint8Array(across * steps);
+        for (let n = 0; n < steps; n++) {
+            for (let u = 0; u < across; u++) {
+                const here = at(u, n * 2);
+                if (here > 0.96) continue;
+                const dip = d => Math.min(value(u - d, n * 2), value(u + d, n * 2)) - here > 0.05;
+                if (!dip(4) && !dip(12)) continue;
+                for (let k = Math.max(0, u - 1); k <= Math.min(across - 1, u + 1); k++) ridge[n * across + k] = 1;
+            }
+        }
+
+        const found = [];
+        for (let slope = -0.06; slope <= 0.06; slope += 2 / along) {
+            const hits = new Uint16Array(across);
+            for (let n = 0; n < steps; n++) {
+                const shift = Math.round(slope * (n * 2 - along / 2));
+                for (let u = Math.max(0, -shift); u < Math.min(across, across - shift); u++) hits[u] += ridge[n * across + u + shift];
+            }
+            hits.forEach((count, middle) => { if (count > steps * 0.6) found.push({ upright, middle, slope, count }); });
+        }
+        found.sort((a, b) => b.count - a.count);
+        const kept = [];
+        found.forEach(fold => {
+            if (kept.length >= 6 || kept.some(k => Math.abs(k.middle - fold.middle) < across * 0.03)) return;
+            // Present all the way, up to both ends of the scan
+            const parts = new Array(10).fill(0);
+            for (let n = 0; n < steps; n++) {
+                const u = Math.round(fold.middle + fold.slope * (n * 2 - along / 2));
+                if (u >= 0 && u < across && ridge[n * across + u]) parts[Math.min(9, Math.floor(n * 10 / steps))]++;
+            }
+            const share = parts.map(count => count / (steps / 10));
+            const reaches = [0, steps - Math.ceil(steps * 0.025)].every(from => {
+                let count = 0;
+                for (let n = from; n < from + steps * 0.025 && n < steps; n++) {
+                    const u = Math.round(fold.middle + fold.slope * (n * 2 - along / 2));
+                    if (u >= 0 && u < across && ridge[n * across + u]) count++;
+                }
+                return count > steps * 0.025 * 0.4;
+            });
+            if (reaches && share.every(p => p > 0.25) && share[0] > 0.6 && share[9] > 0.6) kept.push(fold);
+        });
+        folds.push(...kept);
+    });
+
+    // Lines along three or four sides are a printed frame, not folds
+    const sideOf = ({ upright, middle }) => {
+        const at = middle / (upright ? cols : rows);
+        return at < 0.12 ? (upright ? 'left' : 'top') : at > 0.88 ? (upright ? 'right' : 'bottom') : null;
+    };
+    const framed = new Set(folds.map(sideOf).filter(Boolean)).size >= 3;
+    return framed ? folds.filter(fold => !sideOf(fold)) : folds;
+}
+
+// Takes folds out by undoing how much they darken the page: whatever is printed under
+// them, such as the watermark, shows again. Text and pen strokes that cross a fold are
+// much darker than the fold and are left as they are. Returns how many were taken out.
+function liftFolds(pixels) {
+    const { data, width, height } = pixels;
+    const grid = inkGrid(pixels);
+    const { cell } = grid;
+    let lifted = 0;
+    findFolds(grid).forEach(({ upright, middle, slope }) => {
+        const across = upright ? width : height, along = upright ? height : width;
+        const index = (u, v) => (upright ? v * width + u : u * width + v) * 4;
+        const center = v => Math.round((middle + slope * (v / cell - along / cell / 2) + 0.5) * cell);
+        const reach = 14 * cell;
+        const size = reach * 2 + 1;
+
+        // The fold is measured only where it crosses blank paper: bright on both sides,
+        // with nothing but one smooth dip in between
+        const blank = [];
+        const line = new Float32Array(size);
+        for (let v = 0; v < along; v += 2) {
+            const from = center(v) - reach;
+            for (let k = 0; k < size; k++) {
+                const u = from + k;
+                const p = u >= 0 && u < across ? index(u, v) : -1;
+                line[k] = p < 0 ? 1 : Math.min(data[p], data[p + 1], data[p + 2]) / 255;
+            }
+            let low = 0;
+            for (let k = 1; k < size; k++) if (line[k] < line[low]) low = k;
+            if (Math.abs(low - reach) > cell * 5 || line[0] < 0.93 || line[size - 1] < 0.93) continue;
+            let smooth = true;
+            for (const way of [-1, 1]) {
+                let highest = line[low];
+                for (let k = low; k >= 0 && k < size && smooth; k += way) {
+                    if (line[k] < highest - 0.08) smooth = false;
+                    highest = Math.max(highest, line[k]);
+                }
+            }
+            if (smooth) blank.push(v);
+        }
+        if (blank.length < Math.max(30, along * 0.02)) return; // too little to go by
+
+        // Its darkness at each distance from the center, from the nearest blank places
+        const stride = 12;
+        const stations = Math.ceil(along / stride) + 1;
+        const shade = new Float32Array(stations * size * 3).fill(1);
+        const samples = new Array(25);
+        let first = 0;
+        for (let s = 0; s < stations; s++) {
+            const v = s * stride;
+            while (first + 25 < blank.length && blank[first + 25] - v < v - blank[first]) first++;
+            const near = blank.slice(first, first + 25);
+            for (let k = 0; k < size; k++) {
+                for (let c = 0; c < 3; c++) {
+                    near.forEach((place, i) => {
+                        const u = center(place) + k - reach;
+                        samples[i] = u >= 0 && u < across ? data[index(u, place) + c] : 255;
+                    });
+                    shade[(s * size + k) * 3 + c] = samples.sort((x, y) => x - y)[12] / 255;
+                }
+            }
+        }
+
+        lifted++;
+        for (let v = 0; v < along; v++) {
+            const s = Math.floor(v / stride), mix = v / stride - s;
+            for (let k = 0; k < size; k++) {
+                const u = center(v) + k - reach;
+                if (u < 0 || u >= across) continue;
+                const p = index(u, v);
+                const here = (s * size + k) * 3, next = here + size * 3;
+                const r = shade[here] + (shade[next] - shade[here]) * mix;
+                const g = shade[here + 1] + (shade[next + 1] - shade[here + 1]) * mix;
+                const b = shade[here + 2] + (shade[next + 2] - shade[here + 2]) * mix;
+                if (Math.min(r, g, b) > 0.985) continue;
+                const clean = [data[p] / Math.max(0.1, r), data[p + 1] / Math.max(0.1, g), data[p + 2] / Math.max(0.1, b)];
+                // 0 for ink over the fold, 1 for the fold on paper or on the pale watermark
+                const lift = Math.min(1, Math.max(0, (Math.max(...clean) / 255 - 0.5) / 0.2));
+                const paper = Math.min(...clean) > 205; // what is left there is only grain
+                for (let c = 0; c < 3; c++) {
+                    data[p + c] += ((paper ? 255 : Math.min(255, clean[c])) - data[p + c]) * lift;
+                }
+            }
+        }
+    });
+    return lifted;
 }
 
 // ---- Marks that don't belong to the certificate ----
@@ -293,11 +451,29 @@ function findShapes({ cols, rows, ink, color }, skip, inkLevel) {
             && s.dark > s.cells * 0.7 && s.color < s.cells * 0.15
             && (s.right < cols * 0.1 || s.left > cols * 0.9 || s.bottom < rows * 0.07 || s.top > rows * 0.93);
     };
-    const print = around(shapes.filter(s => s && s.solid && !isBlob(s)));
-    shapes.forEach(s => {
-        if (!s || !s.solid || !print || !isBlob(s)) return;
-        s.hole = s.right < print.left || s.left > print.right || s.bottom < print.top || s.top > print.bottom;
-        if (s.hole) s.solid = false;
+    // A long thin gray line beside the print is the edge of the paper or a shadow
+    const isStripe = s => {
+        const w = s.right - s.left + 1, h = s.bottom - s.top + 1;
+        return Math.max(w, h) >= Math.min(w, h) * 8 && s.color < s.cells * 0.25
+            && (h > w ? h > rows * 0.06 : w > cols * 0.3);
+    };
+    // A tiny dark mark is dust or a scrap of such a line, if it is well away from all print
+    const isScrap = s => s.size <= 6 && s.color < s.cells * 0.25;
+    const print = around(shapes.filter(s => s && s.solid && !isBlob(s) && !isStripe(s) && !isScrap(s)));
+    const sideOf = s => s.right < print.left + 2 ? 'left' : s.left > print.right - 2 ? 'right'
+        : s.bottom < print.top + 2 ? 'top' : s.top > print.bottom - 2 ? 'bottom' : null;
+    const strayed = print ? shapes.filter(s => s && s.solid && (isBlob(s) || isStripe(s)) && sideOf(s)) : [];
+    const apart = s => s.right < print.left - 10 || s.left > print.right + 10
+        || s.bottom < print.top - 10 || s.top > print.bottom + 10;
+    if (print) shapes.forEach(s => { if (s && s.solid && isScrap(s) && apart(s)) { s.solid = false; s.faint = true; } });
+    // Long lines on three or four sides are a printed frame
+    const framed = new Set(strayed.filter(s => isStripe(s)
+        && (s.bottom - s.top > rows * 0.5 || s.right - s.left > cols * 0.5)).map(sideOf)).size >= 3;
+    strayed.forEach(s => {
+        if (isBlob(s)) s.hole = true;
+        else if (!framed) s.stripe = true;
+        else return;
+        s.solid = false;
     });
 
     // The certificate itself reaches as far as its solid shapes do
@@ -331,13 +507,14 @@ function markSmudges(grid, erase, inkLevel) {
     const inMargin = s => s.left < box.left || s.right > box.right || s.top < box.top || s.bottom > box.bottom
         || s.right < bandX || s.left > cols - bandX || s.bottom < bandY || s.top > rows - bandY;
     const smudge = shapes.map((s, id) => !!s && !s.solid && inMargin(s)
-        && (!besidePrint[id] || s.hole || (s.faint && s.size >= 15)));
+        && (!besidePrint[id] || s.hole || s.stripe || (s.faint && s.size >= 15)));
 
-    // Include the pale rim of each mark, but nothing of a neighbouring shape
-    const RIM = 3;
+    // Include the pale rim of each mark, but nothing of a neighbouring shape. The shadow
+    // beside a paper edge is wider.
     for (let i = 0; i < owner.length; i++) {
         if (!smudge[owner[i]]) continue;
         const x = i % cols, y = (i - x) / cols;
+        const RIM = shapes[owner[i]].stripe ? 8 : 3;
         for (let ny = Math.max(0, y - RIM); ny <= Math.min(rows - 1, y + RIM); ny++) {
             for (let nx = Math.max(0, x - RIM); nx <= Math.min(cols - 1, x + RIM); nx++) {
                 const next = ny * cols + nx;
@@ -348,13 +525,159 @@ function markSmudges(grid, erase, inkLevel) {
     return shapes.some((s, id) => smudge[id] && s.size > 3);
 }
 
+// ---- The line of small print at the bottom ----
+
+// Returns a copy of a cleaned scan without the last line ("This certificate is generated
+// from…"), or null when there is no such line. Only the letters are erased: seals, stamps
+// and signatures that run over the line stay whole. angle = rotation that levels the page.
+function cutBottomLine(scan, angle) {
+    const { width, height } = scan;
+    const pixels = scan.getContext('2d').getImageData(0, 0, width, height);
+    const grid = inkGrid(pixels);
+    const { cols, rows, color } = grid;
+    const erase = new Uint8Array(cols * rows);
+    const { owner, shapes } = findShapes(grid, erase, findInkLevel(pixels, grid, erase));
+
+    // Measure along the level page, whatever the tilt of the scan
+    const sin = Math.sin(angle * Math.PI / 180), cos = Math.cos(angle * Math.PI / 180);
+    const levelX = (x, y) => x * cos - y * sin, levelY = (x, y) => x * sin + y * cos;
+    const list = shapes.filter(Boolean);
+    list.forEach(s => {
+        const x = (s.left + s.right) / 2, y = (s.top + s.bottom) / 2;
+        s.x = levelX(x, y);
+        s.y = levelY(x, y);
+        s.w = s.right - s.left + 1;
+        s.tint = s.color / s.cells;
+        s.small = s.bottom - s.top + 1 <= rows * 0.016 + s.w * Math.abs(sin);
+    });
+    const solid = list.filter(s => s.solid);
+    if (!solid.length) return null;
+    const left = Math.min(...solid.map(s => s.x - s.w / 2)), right = Math.max(...solid.map(s => s.x + s.w / 2));
+    const top = Math.min(...solid.map(s => s.y)), bottom = Math.max(...solid.map(s => s.y));
+
+    // The lowest row that runs across the page without a break. Rows of stamps and names
+    // have wide gaps in between; a gap in the line itself has a seal in it.
+    const letters = solid.filter(s => s.small && s.y > top + (bottom - top) * 0.88);
+    // How far each large shape reaches in one row. Its outline as a whole says little,
+    // since a seal may overlap the watermark and form one shape with it.
+    const bridgesAt = (y) => {
+        const found = new Map();
+        for (let x = 0; x < cols; x++) {
+            // Cells of this level row on the tilted page
+            const middle = Math.round((y - x * sin) / cos);
+            for (let cy = Math.max(0, middle - 4); cy <= Math.min(rows - 1, middle + 4); cy++) {
+                const id = owner[cy * cols + x];
+                if (!id || shapes[id].small) continue;
+                const at = levelX(x, cy), span = found.get(id);
+                if (span) { span[0] = Math.min(span[0], at); span[1] = Math.max(span[1], at); }
+                else found.set(id, [at, at]);
+            }
+        }
+        return [...found.values()];
+    };
+    const rowAt = y => letters.filter(s => Math.abs(s.y - y) <= rows * 0.005).sort((a, b) => a.x - b.x);
+    const width100 = (right - left) / 100;
+    const covered = row => row.reduce((sum, s) => sum + s.w, 0);
+    const isLine = (y) => {
+        const row = rowAt(y);
+        if (covered(row) < width100 * 25) return false;
+        const bridges = bridgesAt(y);
+        let end = row[0].x - row[0].w / 2;
+        const start = end;
+        for (const s of row) {
+            const next = s.x - s.w / 2;
+            if (next - end > width100 * 4) {
+                // Whatever is not under a seal must still be short
+                const hidden = bridges.reduce((sum, [from, to]) =>
+                    sum + Math.max(0, Math.min(next, to) - Math.max(end, from)), 0);
+                if (next - end - hidden > width100 * 4) return false;
+            }
+            end = Math.max(end, s.x + s.w / 2);
+        }
+        return end - start > width100 * 45;
+    };
+    const lowest = letters.map(s => s.y).sort((a, b) => b - a).find(isLine);
+    if (lowest === undefined) return null;
+    const best = letters.map(s => s.y).filter(y => y <= lowest && y > lowest - rows * 0.01)
+        .reduce((a, b) => covered(rowAt(b)) > covered(rowAt(a)) ? b : a);
+    const tints = rowAt(best).map(s => s.tint).sort((a, b) => a - b);
+    const tint = tints[tints.length >> 1];
+
+    const likeLine = value => Math.abs(value - tint) < 0.2;
+    const reach = rows * 0.008;
+
+    // A seal is never touched: every letter that lies within its outline, row by row,
+    // stays as it is. Letters merged into a colored seal don't widen that outline.
+    const spans = new Map(); // shape number: { row: [first, last] column }
+    owner.forEach((id, i) => {
+        if (!id || shapes[id].small || (!likeLine(shapes[id].tint) && likeLine(color[i]))) return;
+        const x = i % cols, y = (i - x) / cols;
+        if (!spans.has(id)) spans.set(id, new Map());
+        const span = spans.get(id).get(y);
+        if (span) span[1] = x;
+        else spans.get(id).set(y, [x, x]);
+    });
+    const inSeal = (s) => {
+        for (const seal of spans.values()) {
+            for (let y = s.top; y <= s.bottom; y++) {
+                const span = seal.get(y);
+                if (span && s.right >= span[0] - 2 && s.left <= span[1] + 2) return true;
+            }
+        }
+        return false;
+    };
+    const cut = shapes.map(s => !!s && s.small && Math.abs(s.y - best) <= reach && likeLine(s.tint) && !inSeal(s));
+
+    // Full stops and commas of a stamp may have lost their color, so they go by what is near
+    const nearKept = (x, y, distance, test) => {
+        for (let ny = Math.max(0, y - distance); ny <= Math.min(rows - 1, y + distance); ny++) {
+            for (let nx = Math.max(0, x - distance); nx <= Math.min(cols - 1, x + distance); nx++) {
+                const id = owner[ny * cols + nx];
+                if (id && !cut[id] && test(shapes[id])) return true;
+            }
+        }
+        return false;
+    };
+    const isStamp = s => !s.faint && !likeLine(s.tint);
+    shapes.forEach((s, id) => {
+        if (cut[id] && s.size <= 6 && nearKept(Math.round((s.left + s.right) / 2), Math.round((s.top + s.bottom) / 2), 8, isStamp)) {
+            cut[id] = false;
+        }
+    });
+
+    const RIM = 2;
+    owner.forEach((id, i) => {
+        if (!cut[id]) return;
+        const x = i % cols, y = (i - x) / cols;
+        erase[i] = 1;
+        for (let ny = Math.max(0, y - RIM); ny <= Math.min(rows - 1, y + RIM); ny++) {
+            for (let nx = Math.max(0, x - RIM); nx <= Math.min(cols - 1, x + RIM); nx++) {
+                const next = ny * cols + nx;
+                if (!owner[next] && !erase[next] && !nearKept(nx, ny, RIM, () => true)) erase[next] = 1;
+            }
+        }
+    });
+
+    eraseCells(pixels, grid, erase);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext('2d', { willReadFrequently: true }).putImageData(pixels, 0, 0);
+    return canvas;
+}
+
 // Where the certificate's own print is on a cleaned scan, in pixels, or null for a blank page
 function findPrint(canvas) {
     const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
     const grid = inkGrid(pixels);
     const nothing = new Uint8Array(grid.ink.length);
-    const { box } = findShapes(grid, nothing, findInkLevel(pixels, grid, nothing));
-    return box && {
+    // Dust must not shift the page, and a dot of real print always has larger print beside it
+    const print = findShapes(grid, nothing, findInkLevel(pixels, grid, nothing)).shapes.filter(s => s && s.solid && s.size > 5);
+    const box = print.length > 0 && {
+        left: Math.min(...print.map(s => s.left)), right: Math.max(...print.map(s => s.right)),
+        top: Math.min(...print.map(s => s.top)), bottom: Math.max(...print.map(s => s.bottom))
+    };
+    return !box ? null : {
         x: box.left * grid.cell,
         y: box.top * grid.cell,
         w: (box.right - box.left + 1) * grid.cell,
@@ -385,6 +708,95 @@ function deepenInk({ data }, inkLevel) {
         data[p] = curve[data[p]];
         data[p + 1] = curve[data[p + 1]];
         data[p + 2] = curve[data[p + 2]];
+    }
+}
+
+// Makes text and lines in black ink properly black with a firm edge, so they read easily.
+// A pixel counts as ink by where it lies between the darkest and lightest spots around it,
+// which also brings out thin strokes. It only ever darkens, and leaves colored ink alone.
+function blackenText({ data, width, height }) {
+    const length = width * height;
+    const luma = new Uint8Array(length);
+    for (let i = 0, p = 0; i < length; i++, p += 4) {
+        luma[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
+    }
+    const unit = Math.max(width, height) / 2500;
+    const near = Math.max(1, Math.round(2 * unit)), wide = Math.max(2, Math.round(5 * unit));
+    const darkest = spread(luma, width, height, near, false);
+    const lightest = spread(luma, width, height, wide, true);
+    const ramp = (value, from, to) => Math.min(1, Math.max(0, (value - from) / (to - from)));
+
+    const source = data.slice();
+    for (let y = near; y < height - near; y++) {
+        for (let x = near; x < width - near; x++) {
+            const i = y * width + x;
+            // Inside a large black area, such as in a QR code, no paper is in sight
+            const low = darkest[i], light = Math.max(lightest[i], 190), range = light - low;
+            if (low > 165 || luma[i] > 200 || range < 50) continue;
+            const ink = ramp((light - luma[i]) / range, 0.42, 0.78);
+            if (!ink) continue;
+
+            // The color of the ink here, mostly from its darkest pixels: a scanner leaves
+            // thin color fringes on black text, which even out over a few pixels
+            let r = 0, g = 0, b = 0, total = 0;
+            for (let v = y - near; v <= y + near; v++) {
+                for (let u = x - near; u <= x + near; u++) {
+                    const k = v * width + u;
+                    const weight = Math.max(0, low + range * 0.5 - luma[k]);
+                    r += source[k * 4] * weight;
+                    g += source[k * 4 + 1] * weight;
+                    b += source[k * 4 + 2] * weight;
+                    total += weight;
+                }
+            }
+            if (!total) continue;
+            const color = (Math.max(r, g, b) - Math.min(r, g, b)) / total;
+            const amount = ink * (1 - ramp(color, 28, 55)) * (1 - ramp(low, 115, 165));
+            const p = i * 4;
+            for (let c = 0; c < 3; c++) data[p + c] = Math.min(source[p + c], luma[i]) * amount * (1 - 0.9 * amount) + source[p + c] * (1 - amount);
+        }
+    }
+}
+
+// The largest or smallest value within a square around each pixel
+function spread(values, width, height, radius, largest) {
+    const flip = largest ? 0 : 255; // the smallest value is the largest one of the negative
+    const rows = new Uint8Array(values.length), out = new Uint8Array(values.length);
+    for (let y = 0; y < height; y++) {
+        const start = y * width;
+        for (let x = 0; x < width; x++) {
+            const to = start + Math.min(width - 1, x + radius);
+            let best = 0;
+            for (let k = start + Math.max(0, x - radius); k <= to; k++) {
+                const value = values[k] ^ flip;
+                if (value > best) best = value;
+            }
+            rows[start + x] = best;
+        }
+    }
+    for (let y = 0; y < height; y++) {
+        const start = y * width, to = Math.min(height - 1, y + radius);
+        for (let v = Math.max(0, y - radius); v <= to; v++) {
+            const row = v * width;
+            for (let x = 0; x < width; x++) if (rows[row + x] > out[start + x]) out[start + x] = rows[row + x];
+        }
+    }
+    if (flip) for (let i = 0; i < out.length; i++) out[i] ^= flip;
+    return out;
+}
+
+// Strengthens colors around their own brightness. Paper, black text and other nearly
+// gray pixels keep their color, so they don't pick up a tint.
+function enrichColors({ data }, amount) {
+    for (let p = 0; p < data.length; p += 4) {
+        const r = data[p], g = data[p + 1], b = data[p + 2];
+        const strength = Math.max(r, g, b) - Math.min(r, g, b);
+        if (strength < 16) continue;
+        const gain = 1 + (amount - 1) * Math.min(1, (strength - 16) / 24);
+        const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+        data[p] = gray + (r - gray) * gain;
+        data[p + 1] = gray + (g - gray) * gain;
+        data[p + 2] = gray + (b - gray) * gain;
     }
 }
 

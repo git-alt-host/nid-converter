@@ -125,6 +125,8 @@ section {
 
 .text-btn:hover { color: var(--ink); text-decoration: underline; }
 
+.text-btn.strong { color: var(--accent); font-weight: 600; }
+
 .icon-btn {
     display: grid;
     place-items: center;
@@ -487,6 +489,38 @@ footer {
         repeating-linear-gradient(to right, rgba(229, 52, 139, 0.75) 0 1px, transparent 1px 12.5%),
         repeating-linear-gradient(to bottom, rgba(229, 52, 139, 0.75) 0 1px, transparent 1px 12.5%);
 }
+
+/* Crop frame: everything outside it is dimmed */
+.crop-box {
+    position: absolute;
+    z-index: 4;
+    cursor: move;
+    touch-action: none;
+    user-select: none;
+    outline: 1px solid #fff;
+    box-shadow: 0 0 0 1px var(--accent), 0 0 0 9999px rgba(20, 28, 25, 0.5);
+}
+
+.crop-box i {
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    margin: -6px;
+    background: #fff;
+    border: 2px solid var(--accent);
+    border-radius: 3px;
+    touch-action: none;
+}
+
+.crop-box i::after { content: ""; position: absolute; inset: -8px; } /* easier to grab */
+.crop-box i[data-crop*="n"] { top: 0; }
+.crop-box i[data-crop*="s"] { top: 100%; }
+.crop-box i[data-crop*="w"] { left: 0; }
+.crop-box i[data-crop*="e"] { left: 100%; }
+.crop-box i[data-crop="n"], .crop-box i[data-crop="s"] { left: 50%; width: 32px; margin-left: -16px; cursor: ns-resize; }
+.crop-box i[data-crop="w"], .crop-box i[data-crop="e"] { top: 50%; height: 32px; margin-top: -16px; cursor: ew-resize; }
+.crop-box i[data-crop="nw"], .crop-box i[data-crop="se"] { cursor: nwse-resize; }
+.crop-box i[data-crop="ne"], .crop-box i[data-crop="sw"] { cursor: nesw-resize; }
 
 /* Alignment guides */
 .guide {

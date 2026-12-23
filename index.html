@@ -91,6 +91,10 @@
                     <input type="checkbox" id="polish" checked>
                     Auto polish
                 </label>
+                <label class="check-row" title="Leaves out the line of small print under the seal" hidden>
+                    <input type="checkbox" id="cut-line" checked>
+                    Cut bottom line
+                </label>
             </section>
         </div>
 
@@ -105,6 +109,9 @@
             <div class="page-bar">
                 <span id="page-label"></span>
                 <button class="text-btn" id="align-btn" title="Straighten, size and position both cards">Auto-align</button>
+                <button class="text-btn" id="crop-btn" title="Cut away empty space around the certificate">Crop</button>
+                <button class="text-btn" id="crop-cancel" hidden>Cancel</button>
+                <button class="text-btn strong" id="crop-apply" hidden>Apply crop</button>
                 <button class="text-btn" id="turn-btn" title="Turn the page a quarter to the right">Turn 90°</button>
                 <button class="text-btn" data-pick="pdf">Replace PDF</button>
                 <button class="text-btn" data-pick="certificate">Replace scan</button>
@@ -123,6 +130,11 @@
                 <div class="card-box" data-side="back" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
                     <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
                     <i data-edge="rotate" title="Drag to rotate"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8 A5 5 0 1 1 11 4 M11.5 1.5 V4.5 H8.5"/></svg></i>
+                </div>
+
+                <div class="crop-box" id="crop-box" hidden>
+                    <i data-crop="n"></i><i data-crop="s"></i><i data-crop="w"></i><i data-crop="e"></i>
+                    <i data-crop="nw"></i><i data-crop="ne"></i><i data-crop="sw"></i><i data-crop="se"></i>
                 </div>
 
                 <button class="upload-box" data-pick="pdf">

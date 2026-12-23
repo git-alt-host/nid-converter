@@ -72,8 +72,10 @@ const smartSettings = {
     back: { x: { value: 0 }, y: { value: 0 }, ...buildFields('smart', 'back') }
 };
 // polish: 1 shows the cleaned-up scan, 0 the scan as it came in
+// cut: 1 leaves out the line of small print at the bottom, 0 keeps it
+// crop: the part of the page to use as { x, y, w, h }, in fractions of it, or empty for all
 const certificateSettings = {
-    front: { x: { value: 0 }, y: { value: 0 }, polish: { value: 1 }, ...buildFields('certificate', 'front') }
+    front: { x: { value: 0 }, y: { value: 0 }, polish: { value: 1 }, cut: { value: 1 }, crop: { value: null }, ...buildFields('certificate', 'front') }
 };
 const fieldGroups = { online: settings, smart: smartSettings, certificate: certificateSettings };
 const sidesOf = mode => mode === 'certificate' ? ['front'] : ['front', 'back'];
@@ -100,8 +102,9 @@ let cachedSourceCanvas = null; // rendered PDF page
 let pdfName = '';
 const smartImages = { front: null, back: null };
 let frontName = ''; // file name of the front photo, used for the saved file
-// { name, scan, original, clean, base, inset }: the scan as loaded, both versions of it
-// with white space around, and where the page goes on the A4 sheet
+// { name, scan, original, whole, cut }: the scan as loaded, also with white space around it,
+// and the cleaned page with and without its bottom line. Each of those two is
+// { clean, base, inset }, with its own place on the A4 sheet; cut is null if there is no line.
 let certificate = null;
 
 let currentMode = 'online';
@@ -130,6 +133,7 @@ const pickModes = { pdf: 'online', front: 'smart', back: 'smart', certificate: '
 
 // Brings the whole interface in line with the current mode and loaded files
 function refreshUI() {
+    cropping = null;
     document.querySelectorAll('#mode-switch button').forEach(b => {
         b.classList.toggle('active', b.dataset.mode === currentMode);
     });
@@ -145,10 +149,12 @@ function refreshUI() {
     const single = currentMode === 'certificate';
     alignBtn.hidden = !isReady() || single; // a certificate is aligned as it loads
     turnBtn.hidden = !isReady() || !single;
+    showCropTool();
     document.getElementById('side-switch').hidden = single;
     document.getElementById('position-title').hidden = !single;
     tuneBoth.parentElement.hidden = single;
     polishBox.parentElement.hidden = !single;
+    cutBox.parentElement.hidden = !single || !certificate?.cut;
     if (single) activeSide = 'front';
     showNote('');
 
@@ -304,7 +310,10 @@ function render() {
 
     layout.front = layout.back = null;
     if (currentMode === 'smart') drawSmartImages(ctx);
-    else if (currentMode === 'certificate') { if (certificate) drawCertificate(ctx); }
+    else if (currentMode === 'certificate') {
+        if (cropping) drawCropView(ctx);
+        else if (certificate) drawCertificate(ctx);
+    }
     else if (cachedSourceCanvas) drawCroppedImages(ctx, cachedSourceCanvas);
 
     previewCanvas.width = Math.round(A4_WIDTH / 3);
@@ -317,6 +326,7 @@ function render() {
 function requestUpdate() {
     if (!isReady()) return;
     if (renderFrame === null) renderFrame = requestAnimationFrame(render);
+    if (cropping) return; // nothing to save until the crop is applied
     clearTimeout(debounceTimer);
     if (!isComplete()) {
         setStatus(`Add the ${hasCard('front') ? 'back' : 'front'} image to save`);
@@ -636,7 +646,7 @@ cardBoxes.forEach(el => {
 
 document.getElementById('position-reset').addEventListener('click', () => {
     Object.entries(fieldGroups[currentMode][activeSide]).forEach(([key, input]) => {
-        if (key !== 'polish') input.value = input.defaultValue ?? 0;
+        if (key !== 'polish' && key !== 'cut') input.value = input.defaultValue ?? 0;
     });
     if (currentMode === 'online') onlinePlacement[activeSide] = structuredClone(startPlacement[activeSide]);
     requestUpdate();
@@ -969,7 +979,7 @@ function recordHistory() {
 }
 
 function stepHistory(from, to) {
-    if (!isReady()) return;
+    if (!isReady() || cropping) return;
     recordHistory();
     const h = editHistory[currentMode];
     if (h[from].length === 0) return;
@@ -1005,6 +1015,7 @@ window.addEventListener('keydown', (e) => {
 const tuneInputs = document.querySelectorAll('[data-tune]');
 const tuneBoth = document.getElementById('tune-both');
 const polishBox = document.getElementById('polish');
+const cutBox = document.getElementById('cut-line');
 let draftTuning = false; // low-res tuning while a slider moves, full quality once it settles
 
 const tuneSides = () => tuneBoth.checked ? sidesOf(currentMode) : [activeSide];
@@ -1016,11 +1027,14 @@ function syncTuneInputs() {
         input.nextElementSibling.value = input.value;
     });
     polishBox.checked = certificateSettings.front.polish.value === 1;
+    cutBox.checked = certificateSettings.front.cut.value === 1;
 }
 
-polishBox.addEventListener('change', () => {
-    certificateSettings.front.polish.value = polishBox.checked ? 1 : 0;
-    requestUpdate();
+[[polishBox, 'polish'], [cutBox, 'cut']].forEach(([box, key]) => {
+    box.addEventListener('change', () => {
+        certificateSettings.front[key].value = box.checked ? 1 : 0;
+        requestUpdate();
+    });
 });
 
 tuneInputs.forEach(input => {
@@ -1036,7 +1050,9 @@ tuneInputs.forEach(input => {
 
 document.getElementById('tune-reset').addEventListener('click', () => {
     tuneSides().forEach(side => { tuning[currentMode][side] = newTune(); });
-    if (currentMode === 'certificate') certificateSettings.front.polish.value = 1;
+    if (currentMode === 'certificate') {
+        certificateSettings.front.polish.value = certificateSettings.front.cut.value = 1;
+    }
     syncTuneInputs();
     requestUpdate();
 });
@@ -1286,57 +1302,69 @@ function prepareCertificate(scan, name, findDirection = true) {
     currentMode = 'certificate';
     activeSide = 'front';
     draftTuning = false;
-    certificate = { name, scan, original: withWhiteEdge(scan), clean: withWhiteEdge(clean) };
     const fields = certificateSettings.front;
-    const whole = { x: 0, y: 0, w: certificate.clean.width, h: certificate.clean.height };
     // The page is straight from the start, and Reset brings it back to that
     const level = tilt === null || Math.abs(tilt) < 0.05 ? 0 : Number((-tilt).toFixed(1));
     fields.x.value = fields.y.value = 0;
     fields.w.value = fields.h.value = 100;
     fields.r.value = fields.r.defaultValue = level;
-    fields.polish.value = 1;
+    fields.polish.value = fields.cut.value = 1;
+    fields.crop.value = null;
     tuning.certificate.front = newTune();
-    fitCertificate(scan, whole);
+    const withoutLine = cutBottomLine(clean, level);
+    certificate = {
+        name, scan,
+        original: withWhiteEdge(scan),
+        whole: fitCertificate(scan, withWhiteEdge(clean)),
+        cut: withoutLine && fitCertificate(scan, withWhiteEdge(withoutLine))
+    };
     editHistory.certificate = { undo: [], redo: [], current: takeSnapshot('certificate') };
 
     if (tilt === null) notes.push('Check the tilt');
     else if (level) notes.push(`Straightened ${Math.abs(level)}°`);
     if (removed) notes.push('Margin marks removed');
+    if (withoutLine) notes.push('Bottom line cut');
     return notes;
 }
 
+const PAGE_MARGIN = 40; // white left around the certificate, a little over 3 mm
+
+const fullPageScale = ({ w, h }) => Math.min((A4_WIDTH - PAGE_MARGIN * 2) / w, (A4_HEIGHT - PAGE_MARGIN * 2) / h);
+
 // Places the printed part of the page in the middle of the A4 sheet, at its real size
 // where possible, so that nothing at the edges is lost
-function fitCertificate(scan, whole) {
-    const straight = straighten('front', certificate.clean, whole);
+function fitCertificate(scan, clean) {
+    const whole = { x: 0, y: 0, w: clean.width, h: clean.height };
+    const straight = straighten('front', clean, whole);
     const print = findPrint(straight.source) || straight.crop;
     const ratio = whole.w / straight.crop.w; // the straightened copy may be smaller
     const content = { x: print.x * ratio, y: print.y * ratio, w: print.w * ratio, h: print.h * ratio };
-    let scale = Math.min(A4_WIDTH * 0.92 / content.w, A4_HEIGHT * 0.96 / content.h);
+    let scale = fullPageScale(content);
     let top = (A4_HEIGHT - content.h * scale) / 2;
 
     // A scan in the shape of an A4 sheet shows the real size, and a short text stays at the top
     if (Math.abs(scan.height / scan.width / (A4_HEIGHT / A4_WIDTH) - 1) < 0.06) {
-        scale = Math.min(scale, A4_HEIGHT / scan.height * 1.04);
+        scale = Math.min(scale, A4_HEIGHT / scan.height * 1.2);
         const length = content.h * scale;
         top = (A4_HEIGHT - length) / 2;
         if (length < A4_HEIGHT * 0.85) {
             const edge = (whole.h - scan.height) / 2;
-            top = clamp((content.y - edge) * scale, A4_HEIGHT * 0.02, A4_HEIGHT * 0.98 - length);
+            top = clamp((content.y - edge) * scale, PAGE_MARGIN, A4_HEIGHT - PAGE_MARGIN - length);
         }
     }
-    certificate.inset = {
+    const inset = {
         left: content.x / whole.w,
         top: content.y / whole.h,
         right: 1 - (content.x + content.w) / whole.w,
         bottom: 1 - (content.y + content.h) / whole.h
     };
-    certificate.base = {
+    const base = {
         x: (A4_WIDTH - content.w * scale) / 2 - content.x * scale,
         y: top - content.y * scale,
         w: whole.w * scale,
         h: whole.h * scale
     };
+    return { clean, base, inset };
 }
 
 turnBtn.addEventListener('click', () => {
@@ -1346,16 +1374,149 @@ turnBtn.addEventListener('click', () => {
     showNote(notes.join(' · '));
 });
 
-function drawCertificate(ctx) {
-    const { base, inset, clean, original } = certificate;
-    const fields = certificateSettings.front;
-    const img = placeRect(base, fields);
-    const source = fields.polish.value ? clean : original;
-    const straight = straighten('front', source, { x: 0, y: 0, w: source.width, h: source.height });
-    const src = getTunedSource('front', straight.source, straight.crop, true);
+const certificatePage = () => (certificateSettings.front.cut.value && certificate.cut) || certificate.whole;
+
+// Draws the straightened page, or the given part of it, into a rectangle on the sheet
+function drawPage(ctx, part, to) {
+    const source = certificateSettings.front.polish.value ? certificatePage().clean : certificate.original;
+    const { source: straight, crop } = straighten('front', source, { x: 0, y: 0, w: source.width, h: source.height });
+    const from = part
+        ? { x: part.x * crop.w, y: part.y * crop.h, w: part.w * crop.w, h: part.h * crop.h }
+        : crop;
+    const src = getTunedSource('front', straight, from, true);
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(src.image, src.x, src.y, src.w, src.h, img.x, img.y, img.w, img.h);
+    ctx.drawImage(src.image, src.x, src.y, src.w, src.h, to.x, to.y, to.w, to.h);
+}
+
+function drawCertificate(ctx) {
+    const fields = certificateSettings.front;
+    const crop = fields.crop.value;
+    let { base, inset } = certificatePage();
+    if (crop) {
+        // The cropped part fills the sheet, with the same small margin around it
+        const w = crop.w * certificate.original.width, h = crop.h * certificate.original.height;
+        const scale = fullPageScale({ w, h });
+        base = { x: (A4_WIDTH - w * scale) / 2, y: (A4_HEIGHT - h * scale) / 2, w: w * scale, h: h * scale };
+        inset = noMargins;
+    }
+    const img = placeRect(base, fields);
+    drawPage(ctx, crop, img);
     layout.front = { win: { x: 0, y: 0, w: A4_WIDTH, h: A4_HEIGHT }, base, img, inset };
+}
+
+// ---- Cropping a certificate ----
+
+const cropBox = document.getElementById('crop-box');
+const cropBtn = document.getElementById('crop-btn');
+const MIN_CROP = 0.05;
+let cropping = null; // the crop being drawn, in the same form as the crop setting
+
+// Where the whole page is shown while cropping
+function cropView() {
+    const { width, height } = certificate.original;
+    const scale = Math.min(A4_WIDTH / width, A4_HEIGHT / height);
+    return { x: (A4_WIDTH - width * scale) / 2, y: (A4_HEIGHT - height * scale) / 2, w: width * scale, h: height * scale };
+}
+
+function drawCropView(ctx) {
+    drawPage(ctx, null, cropView());
+}
+
+// Shows the crop frame and its buttons while cropping, and the usual ones otherwise
+function showCropTool() {
+    const single = currentMode === 'certificate' && isReady();
+    cropBtn.hidden = !single || !!cropping;
+    ['crop-apply', 'crop-cancel'].forEach(id => { document.getElementById(id).hidden = !cropping; });
+    cropBox.hidden = !cropping;
+    if (!cropping) return;
+    ['turn-btn', 'clear-btn'].forEach(id => { document.getElementById(id).hidden = true; });
+    document.querySelector('.text-btn[data-pick="certificate"]').hidden = true;
+    controls.inert = true;
+    downloadBtn.disabled = true;
+    placeCropBox();
+}
+
+function placeCropBox() {
+    const view = cropView();
+    cropBox.style.left = `${(view.x + cropping.x * view.w) / A4_WIDTH * 100}%`;
+    cropBox.style.top = `${(view.y + cropping.y * view.h) / A4_HEIGHT * 100}%`;
+    cropBox.style.width = `${cropping.w * view.w / A4_WIDTH * 100}%`;
+    cropBox.style.height = `${cropping.h * view.h / A4_HEIGHT * 100}%`;
+}
+
+cropBtn.addEventListener('click', () => {
+    if (!certificate) return;
+    // Start from the present crop, or from the print the app found
+    const { inset } = certificatePage();
+    cropping = certificateSettings.front.crop.value
+        ? { ...certificateSettings.front.crop.value }
+        : { x: inset.left, y: inset.top, w: 1 - inset.left - inset.right, h: 1 - inset.top - inset.bottom };
+    clearTimeout(debounceTimer);
+    outputVersion++; // stop a save file that is still being made
+    outputDirty = false;
+    setStatus('');
+    showNote('');
+    pageLabel.innerText = 'Drag the edges to crop';
+    showCropTool();
+    render();
+});
+
+function finishCrop(apply) {
+    if (!cropping) return;
+    const fields = certificateSettings.front;
+    if (apply) {
+        fields.crop.value = cropping;
+        // The new crop is fitted to the sheet afresh
+        fields.x.value = fields.y.value = 0;
+        fields.w.value = fields.h.value = 100;
+    }
+    cropping = null;
+    refreshUI();
+    if (apply) recordHistory();
+}
+
+document.getElementById('crop-apply').addEventListener('click', () => finishCrop(true));
+document.getElementById('crop-cancel').addEventListener('click', () => finishCrop(false));
+
+window.addEventListener('keydown', (e) => {
+    if (!cropping || (e.key !== 'Enter' && e.key !== 'Escape')) return;
+    if (e.key === 'Enter' && e.target.closest?.('button')) return; // the button's own action
+    e.preventDefault();
+    finishCrop(e.key === 'Enter');
+});
+
+{
+    let drag = null;
+    cropBox.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        cropBox.setPointerCapture(e.pointerId);
+        drag = { edges: e.target.dataset.crop || '', x: e.clientX, y: e.clientY, start: { ...cropping } };
+    });
+    cropBox.addEventListener('pointermove', (e) => {
+        if (!drag || !cropping) return;
+        const rect = stage.getBoundingClientRect();
+        const view = cropView();
+        const { start, edges } = drag;
+        const dx = (e.clientX - drag.x) / rect.width * A4_WIDTH / view.w;
+        const dy = (e.clientY - drag.y) / rect.height * A4_HEIGHT / view.h;
+        let left = start.x, top = start.y, right = start.x + start.w, bottom = start.y + start.h;
+        if (!edges) {
+            left = clamp(left + dx, 0, 1 - start.w);
+            top = clamp(top + dy, 0, 1 - start.h);
+            right = left + start.w;
+            bottom = top + start.h;
+        }
+        if (edges.includes('w')) left = clamp(left + dx, 0, right - MIN_CROP);
+        if (edges.includes('e')) right = clamp(right + dx, left + MIN_CROP, 1);
+        if (edges.includes('n')) top = clamp(top + dy, 0, bottom - MIN_CROP);
+        if (edges.includes('s')) bottom = clamp(bottom + dy, top + MIN_CROP, 1);
+        cropping = { x: left, y: top, w: right - left, h: bottom - top };
+        placeCropBox();
+    });
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(name => {
+        cropBox.addEventListener(name, () => { drag = null; });
+    });
 }
 
 const noMargins = { left: 0, top: 0, right: 0, bottom: 0 };
