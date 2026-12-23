@@ -845,3 +845,99 @@ function isSideways(scan, tilt) {
     const jumps = list => list.reduce((sum, v, i) => i ? sum + (v - list[i - 1]) ** 2 : 0, 0);
     return jumps(columns) > jumps(rows);
 }
+
+// ---- From a scan to a page on the A4 sheet ----
+
+const PAGE_LIMIT = 4200; // longest side of a straightened page
+const PAGE_MARGIN = 40; // white left around the certificate, a little over 3 mm
+
+const fullPageScale = ({ w, h }) => Math.min((A4_WIDTH - PAGE_MARGIN * 2) / w, (A4_HEIGHT - PAGE_MARGIN * 2) / h);
+
+function quarterTurn(source) {
+    const canvas = document.createElement('canvas');
+    canvas.width = source.height;
+    canvas.height = source.width;
+    const ctx = canvas.getContext('2d');
+    ctx.translate(canvas.width, 0);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(source, 0, 0);
+    return canvas;
+}
+
+// White space around a scan, so that turning it cuts nothing off
+function withWhiteEdge(source) {
+    const edge = Math.round(Math.max(source.width, source.height) * 0.06);
+    const canvas = document.createElement('canvas');
+    canvas.width = source.width + edge * 2;
+    canvas.height = source.height + edge * 2;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(source, edge, edge);
+    return canvas;
+}
+
+// Places the printed part of the page in the middle of the A4 sheet, at its real size
+// where possible, so that nothing at the edges is lost
+function fitCertificate(scan, clean, level) {
+    const whole = { x: 0, y: 0, w: clean.width, h: clean.height };
+    const straight = level === 0 ? clean : turnImage(clean, whole, level, Math.min(1, PAGE_LIMIT / Math.max(whole.w, whole.h)));
+    const print = findPrint(straight) || { x: 0, y: 0, w: straight.width, h: straight.height };
+    const ratio = whole.w / straight.width; // the straightened copy may be smaller
+    const content = { x: print.x * ratio, y: print.y * ratio, w: print.w * ratio, h: print.h * ratio };
+    let scale = fullPageScale(content);
+    let top = (A4_HEIGHT - content.h * scale) / 2;
+
+    // A scan in the shape of an A4 sheet shows the real size, and a short text stays at the top
+    if (Math.abs(scan.height / scan.width / (A4_HEIGHT / A4_WIDTH) - 1) < 0.06) {
+        scale = Math.min(scale, A4_HEIGHT / scan.height * 1.2);
+        const length = content.h * scale;
+        top = (A4_HEIGHT - length) / 2;
+        if (length < A4_HEIGHT * 0.85) {
+            const edge = (whole.h - scan.height) / 2;
+            top = Math.min(Math.max((content.y - edge) * scale, PAGE_MARGIN), A4_HEIGHT - PAGE_MARGIN - length);
+        }
+    }
+    const inset = {
+        left: content.x / whole.w,
+        top: content.y / whole.h,
+        right: 1 - (content.x + content.w) / whole.w,
+        bottom: 1 - (content.y + content.h) / whole.h
+    };
+    const base = {
+        x: (A4_WIDTH - content.w * scale) / 2 - content.x * scale,
+        y: top - content.y * scale,
+        w: whole.w * scale,
+        h: whole.h * scale
+    };
+    return { clean, base, inset };
+}
+
+// Cleans, straightens and places a scan. Returns the page as it came in and cleaned, with
+// and without its bottom line, the rotation that makes it level, and short notes on what
+// was done. cut is null if there is no bottom line.
+function prepareScan(scan, findDirection) {
+    const notes = [];
+    let turned = false;
+    let { canvas: clean, removed } = cleanScan(scan);
+    const tilt = detectTilt(clean, { x: 0, y: 0, w: clean.width, h: clean.height }); // the same for a sideways page
+    if (findDirection && isSideways(clean, tilt ?? 0)) {
+        scan = quarterTurn(scan);
+        clean = quarterTurn(clean);
+        turned = true;
+        notes.push('Turned upright');
+    }
+    const level = tilt === null || Math.abs(tilt) < 0.05 ? 0 : Number((-tilt).toFixed(1));
+    const withoutLine = cutBottomLine(clean, level);
+
+    if (tilt === null) notes.push('Check the tilt');
+    else if (level) notes.push(`Straightened ${Math.abs(level)}°`);
+    if (removed) notes.push('Margin marks removed');
+    if (withoutLine) notes.push('Bottom line cut');
+    return {
+        original: withWhiteEdge(scan),
+        whole: fitCertificate(scan, withWhiteEdge(clean), level),
+        cut: withoutLine && fitCertificate(scan, withWhiteEdge(withoutLine), level),
+        level, notes, turned, tiltFound: tilt !== null
+    };
+}

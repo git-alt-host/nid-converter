@@ -5,7 +5,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>NID Converter</title>
-    <link rel="stylesheet" href="style.css">
+    <!-- Change the version below, everywhere on this page, with every update. Browsers keep old
+         copies of these files, and a mix of old and new ones doesn't work together. -->
+    <link rel="stylesheet" href="style.css?v=2026-12-23">
     <!-- PDF.js library -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <script>
@@ -101,6 +103,7 @@
         <footer>
             <p id="size-info" aria-live="polite"></p>
             <button id="download-btn" class="primary-btn" disabled>Save A4 image</button>
+            <button id="save-one" class="text-btn" hidden>Save only this one</button>
         </footer>
     </aside>
 
@@ -110,6 +113,11 @@
                 <span id="page-label"></span>
                 <button class="text-btn" id="align-btn" title="Straighten, size and position both cards">Auto-align</button>
                 <button class="text-btn" id="crop-btn" title="Cut away empty space around the certificate">Crop</button>
+                <button class="text-btn" id="erase-btn" title="Brush away small marks and spots">Eraser</button>
+                <span class="erase-tools" id="erase-tools" hidden>
+                    <label title="Brush size, also with the [ and ] keys">Size <input type="range" id="erase-size" min="10" max="250" value="45"></label>
+                    <button class="text-btn strong" id="erase-done">Done</button>
+                </span>
                 <button class="text-btn" id="crop-cancel" hidden>Cancel</button>
                 <button class="text-btn strong" id="crop-apply" hidden>Apply crop</button>
                 <button class="text-btn" id="turn-btn" title="Turn the page a quarter to the right">Turn 90°</button>
@@ -137,13 +145,17 @@
                     <i data-crop="nw"></i><i data-crop="ne"></i><i data-crop="sw"></i><i data-crop="se"></i>
                 </div>
 
+                <div class="erase-layer" id="erase-layer" hidden>
+                    <i id="brush-ring"></i>
+                </div>
+
                 <button class="upload-box" data-pick="pdf">
                     <strong>NID PDF</strong>
                     <span>Drop the file here, or click to choose</span>
                 </button>
                 <button class="upload-box" data-pick="certificate">
                     <strong>Birth or death certificate</strong>
-                    <span>Drop the scan here, or click to choose. JPG, PNG or PDF</span>
+                    <span>Drop one or more scans here, or click to choose. JPG, PNG or PDF</span>
                 </button>
                 <button class="upload-box" data-pick="front">
                     <strong>Front image</strong>
@@ -155,18 +167,34 @@
                 </button>
             </div>
         </div>
+
+        <!-- All certificates, when there is more than one -->
+        <nav class="batch" id="batch" aria-label="Certificates" hidden>
+            <div class="batch-head">
+                <button class="icon-btn" id="batch-prev" aria-label="Previous certificate" title="Previous (Page Up)">
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 L5 8 L10 13"/></svg>
+                </button>
+                <span id="batch-count"></span>
+                <button class="icon-btn" id="batch-next" aria-label="Next certificate" title="Next (Page Down)">
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3 L11 8 L6 13"/></svg>
+                </button>
+            </div>
+            <div class="batch-list" id="batch-list"></div>
+        </nav>
     </main>
 
     <input type="file" id="file-input-pdf" accept="application/pdf" hidden>
-    <input type="file" id="file-input-certificate" accept="image/*,application/pdf" hidden>
+    <input type="file" id="file-input-certificate" accept="image/*,application/pdf" multiple hidden>
     <input type="file" id="file-input-front" accept="image/*" hidden>
     <input type="file" id="file-input-back" accept="image/*" hidden>
 
     <!-- Hidden canvas for actual high-res rendering -->
     <canvas id="render-canvas" hidden></canvas>
 
-    <script src="certificate.js"></script>
-    <script src="main.js"></script>
+    <script src="shared.js?v=2026-12-23"></script>
+    <script src="certificate.js?v=2026-12-23"></script>
+    <script src="batch.js?v=2026-12-23"></script>
+    <script src="main.js?v=2026-12-23"></script>
 </body>
 
 </html>

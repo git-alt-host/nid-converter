@@ -1,6 +1,3 @@
-const A4_WIDTH = 2480; // A4 at 300 DPI
-const A4_HEIGHT = 3508;
-
 const controls = document.getElementById('controls');
 const downloadBtn = document.getElementById('download-btn');
 const sizeInfo = document.getElementById('size-info');
@@ -74,8 +71,9 @@ const smartSettings = {
 // polish: 1 shows the cleaned-up scan, 0 the scan as it came in
 // cut: 1 leaves out the line of small print at the bottom, 0 keeps it
 // crop: the part of the page to use as { x, y, w, h }, in fractions of it, or empty for all
+// erase: the eraser's strokes, each { size, points: [x, y, x, y, ...] }, in fractions of the page
 const certificateSettings = {
-    front: { x: { value: 0 }, y: { value: 0 }, polish: { value: 1 }, cut: { value: 1 }, crop: { value: null }, ...buildFields('certificate', 'front') }
+    front: { x: { value: 0 }, y: { value: 0 }, polish: { value: 1 }, cut: { value: 1 }, crop: { value: null }, erase: { value: [] }, ...buildFields('certificate', 'front') }
 };
 const fieldGroups = { online: settings, smart: smartSettings, certificate: certificateSettings };
 const sidesOf = mode => mode === 'certificate' ? ['front'] : ['front', 'back'];
@@ -102,9 +100,9 @@ let cachedSourceCanvas = null; // rendered PDF page
 let pdfName = '';
 const smartImages = { front: null, back: null };
 let frontName = ''; // file name of the front photo, used for the saved file
-// { name, scan, original, whole, cut }: the scan as loaded, also with white space around it,
-// and the cleaned page with and without its bottom line. Each of those two is
-// { clean, base, inset }, with its own place on the A4 sheet; cut is null if there is no line.
+// { name, original, whole, cut }: the scan as loaded with white space around it, and the
+// cleaned page with and without its bottom line. Each of those two is { clean, base, inset },
+// with its own place on the A4 sheet; cut is null if there is no line.
 let certificate = null;
 
 let currentMode = 'online';
@@ -123,8 +121,8 @@ function setStatus(text, warn = false) {
 }
 
 function defaultPageLabel() {
+    if (currentMode === 'certificate' && openScan) return openScan.name;
     if (!isReady()) return 'A4 page';
-    if (currentMode === 'certificate') return certificate.name;
     return currentMode === 'online' ? pdfName : '';
 }
 
@@ -134,6 +132,7 @@ const pickModes = { pdf: 'online', front: 'smart', back: 'smart', certificate: '
 // Brings the whole interface in line with the current mode and loaded files
 function refreshUI() {
     cropping = null;
+    erasing = false;
     document.querySelectorAll('#mode-switch button').forEach(b => {
         b.classList.toggle('active', b.dataset.mode === currentMode);
     });
@@ -142,14 +141,15 @@ function refreshUI() {
     document.querySelectorAll('[data-pick]').forEach(el => {
         const pick = el.dataset.pick;
         const inMode = pickModes[pick] === currentMode;
-        const filled = hasCard(pick === 'back' ? 'back' : 'front');
+        const filled = pick === 'certificate' ? scans.length > 0 : hasCard(pick === 'back' ? 'back' : 'front');
         el.hidden = !inMode || filled === el.classList.contains('upload-box');
     });
-    document.getElementById('clear-btn').hidden = !isReady();
+    document.getElementById('clear-btn').hidden = !isReady() && !(currentMode === 'certificate' && scans.length);
     const single = currentMode === 'certificate';
     alignBtn.hidden = !isReady() || single; // a certificate is aligned as it loads
     turnBtn.hidden = !isReady() || !single;
     showCropTool();
+    showEraser();
     document.getElementById('side-switch').hidden = single;
     document.getElementById('position-title').hidden = !single;
     tuneBoth.parentElement.hidden = single;
@@ -172,29 +172,31 @@ function refreshUI() {
     updateHistoryButtons();
     render();
     requestUpdate();
+    showBatch();
 }
 
 document.querySelectorAll('#mode-switch button').forEach(btn => {
     btn.addEventListener('click', () => {
         currentMode = btn.dataset.mode;
         refreshUI();
+        work();
     });
 });
 
 document.getElementById('clear-btn').addEventListener('click', () => {
     if (currentMode === 'online') cachedSourceCanvas = null;
-    else if (currentMode === 'certificate') certificate = null;
+    else if (currentMode === 'certificate') { if (!clearScans()) return; }
     else smartImages.front = smartImages.back = null;
     refreshUI();
 });
 
 // ---- Uploads: click a box, or drop a file on the page ----
 
-function loadFile(pick, file) {
-    if (!file) return;
-    if (pick === 'pdf') loadPdf(file);
-    else if (pick === 'certificate') loadCertificate(file);
-    else loadSmartImage(file, pick);
+function loadFiles(pick, files) {
+    if (!files.length) return;
+    if (pick === 'pdf') loadPdf(files[0]);
+    else if (pick === 'certificate') addScans([...files]);
+    else loadSmartImage(files[0], pick);
 }
 
 document.querySelectorAll('[data-pick]').forEach(el => {
@@ -204,7 +206,7 @@ document.querySelectorAll('[data-pick]').forEach(el => {
 Object.keys(pickModes).forEach(pick => {
     const input = document.getElementById(`file-input-${pick}`);
     input.addEventListener('change', () => {
-        loadFile(pick, input.files[0]);
+        loadFiles(pick, input.files);
         input.value = ''; // so the same file can be chosen again
     });
 });
@@ -227,7 +229,7 @@ function highlightDrop(pick) {
 // Catch drops everywhere, so a near miss doesn't make the browser open the file
 window.addEventListener('dragover', (e) => {
     e.preventDefault();
-    highlightDrop(stage.contains(e.target) ? dropTarget(e) : null);
+    highlightDrop(stage.contains(e.target) || batchStrip.contains(e.target) ? dropTarget(e) : null);
 });
 window.addEventListener('dragleave', (e) => {
     if (!e.relatedTarget) highlightDrop(null);
@@ -235,7 +237,7 @@ window.addEventListener('dragleave', (e) => {
 window.addEventListener('drop', (e) => {
     e.preventDefault();
     highlightDrop(null);
-    if (stage.contains(e.target)) loadFile(dropTarget(e), e.dataTransfer.files[0]);
+    if (stage.contains(e.target) || batchStrip.contains(e.target)) loadFiles(dropTarget(e), e.dataTransfer.files);
 });
 
 // ---- Number fields ----
@@ -313,6 +315,7 @@ function render() {
     else if (currentMode === 'certificate') {
         if (cropping) drawCropView(ctx);
         else if (certificate) drawCertificate(ctx);
+        else if (openScan?.picture) ctx.drawImage(openScan.picture, 0, 0, A4_WIDTH, A4_HEIGHT);
     }
     else if (cachedSourceCanvas) drawCroppedImages(ctx, cachedSourceCanvas);
 
@@ -327,6 +330,7 @@ function requestUpdate() {
     if (!isReady()) return;
     if (renderFrame === null) renderFrame = requestAnimationFrame(render);
     if (cropping) return; // nothing to save until the crop is applied
+    if (currentMode === 'certificate') scanChanged();
     clearTimeout(debounceTimer);
     if (!isComplete()) {
         setStatus(`Add the ${hasCard('front') ? 'back' : 'front'} image to save`);
@@ -402,8 +406,8 @@ function visibleBox(card) {
 function updateCardBoxes() {
     cardBoxes.forEach(el => {
         const card = layout[el.dataset.side];
-        el.hidden = !card;
-        if (!card) return;
+        el.hidden = !card || erasing;
+        if (el.hidden) return;
         const box = visibleBox(card);
         el.style.left = `${box.x / renderCanvas.width * 100}%`;
         el.style.top = `${box.y / renderCanvas.height * 100}%`;
@@ -548,18 +552,7 @@ function straighten(side, source, crop) {
     const cached = straightCache[side];
     if (cached && cached.original === source && cached.key === key) return cached.result;
 
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(crop.w * scale));
-    canvas.height = Math.max(1, Math.round(crop.h * scale));
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.imageSmoothingQuality = 'high';
-    ctx.translate(canvas.width / 2, canvas.height / 2);
-    ctx.rotate(angle * Math.PI / 180);
-    ctx.scale(scale, scale);
-    ctx.drawImage(source, -(crop.x + crop.w / 2), -(crop.y + crop.h / 2));
-
+    const canvas = turnImage(source, crop, angle, scale);
     const result = { source: canvas, crop: { x: 0, y: 0, w: canvas.width, h: canvas.height } };
     straightCache[side] = { original: source, key, result };
     return result;
@@ -646,7 +639,7 @@ cardBoxes.forEach(el => {
 
 document.getElementById('position-reset').addEventListener('click', () => {
     Object.entries(fieldGroups[currentMode][activeSide]).forEach(([key, input]) => {
-        if (key !== 'polish' && key !== 'cut') input.value = input.defaultValue ?? 0;
+        if (!['polish', 'cut', 'erase'].includes(key)) input.value = input.defaultValue ?? 0;
     });
     if (currentMode === 'online') onlinePlacement[activeSide] = structuredClone(startPlacement[activeSide]);
     requestUpdate();
@@ -761,79 +754,6 @@ function prepareOnlineCards() {
 
 // ---- Tilt detection ----
 
-const MAX_TILT = 10;
-
-// Finds how far a card is tilted, in degrees, or null when its lines give no clear answer.
-// Borders, text rows and barcodes are straight: seen along the right angle their edges pile
-// up into a few sharp peaks, while at any other angle they smear out.
-function detectTilt(source, crop) {
-    const scale = Math.min(1, 800 / Math.max(crop.w, crop.h));
-    const canvas = document.createElement('canvas');
-    const w = canvas.width = Math.max(1, Math.round(crop.w * scale));
-    const h = canvas.height = Math.max(1, Math.round(crop.h * scale));
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, w, h);
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(source, crop.x, crop.y, crop.w, crop.h, 0, 0, w, h);
-    const { data } = ctx.getImageData(0, 0, w, h);
-    const gray = new Float32Array(w * h);
-    for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
-        gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-    }
-
-    // Collect edges that run nearly level (rows) or nearly upright (columns).
-    // The rim is skipped, since the photo's own edge is always level.
-    const rows = [], columns = [];
-    const rim = Math.max(2, Math.round(Math.min(w, h) * 0.01));
-    for (let y = rim; y < h - rim; y++) {
-        for (let x = rim; x < w - rim; x++) {
-            const i = y * w + x;
-            const dx = Math.abs(gray[i + 1] - gray[i - 1]);
-            const dy = Math.abs(gray[i + w] - gray[i - w]);
-            if (dy > 24 && dx < dy * 0.35) rows.push(x - w / 2, y - h / 2, Math.min(dy, 120));
-            else if (dx > 24 && dy < dx * 0.35) columns.push(y - h / 2, x - w / 2, Math.min(dx, 120));
-        }
-    }
-
-    const reach = Math.ceil(Math.hypot(w, h) / 2) + 2;
-    const bins = new Float32Array(reach * 2 + 1);
-    // How sharply edges pile up when viewed along an angle
-    const sharpness = (edges, degrees, direction) => {
-        const sin = Math.sin(degrees * Math.PI / 180) * direction;
-        const cos = Math.cos(degrees * Math.PI / 180);
-        bins.fill(0);
-        for (let k = 0; k < edges.length; k += 3) {
-            const at = edges[k + 1] * cos - edges[k] * sin + reach;
-            const bin = Math.floor(at);
-            const part = at - bin;
-            bins[bin] += edges[k + 2] * (1 - part);
-            bins[bin + 1] += edges[k + 2] * part;
-        }
-        // Smoothing keeps exact pixel rows (0 degrees) from having an unfair advantage
-        let sum = 0;
-        for (let b = 1; b < bins.length - 1; b++) {
-            const v = (bins[b - 1] + 2 * bins[b] + bins[b + 1]) / 4;
-            sum += v * v;
-        }
-        return sum;
-    };
-    const score = degrees => sharpness(rows, degrees, 1) + sharpness(columns, degrees, -1);
-
-    if (rows.length + columns.length < 3 * 400) return null; // almost nothing to go by
-    const coarse = [];
-    for (let a = -MAX_TILT - 2; a <= MAX_TILT + 2; a += 0.5) coarse.push({ a, value: score(a) });
-    let best = coarse.reduce((m, c) => c.value > m.value ? c : m);
-    const typical = coarse.map(c => c.value).sort((a, b) => a - b)[coarse.length >> 1];
-    const center = best.a;
-    for (let a = center - 0.5; a <= center + 0.5; a += 0.05) {
-        const value = score(a);
-        if (value > best.value) best = { a, value };
-    }
-    // Clear cards score 1.3 to 5 here; noise and patterns stay near 1.1
-    const clear = best.value > typical * 1.25;
-    return clear && Math.abs(best.a) <= MAX_TILT ? best.a : null;
-}
 
 // ---- Auto-align: both cards at once ----
 
@@ -979,7 +899,7 @@ function recordHistory() {
 }
 
 function stepHistory(from, to) {
-    if (!isReady() || cropping) return;
+    if (!isReady() || cropping || stroke) return;
     recordHistory();
     const h = editHistory[currentMode];
     if (h[from].length === 0) return;
@@ -1183,15 +1103,16 @@ function loadSmartImage(file, side) {
 }
 
 // Draws the first page of a PDF; getScale picks the size from the page's own size in points
-async function drawPdfPage(file, getScale) {
+async function drawPdfPage(file, getScale, number = 1) {
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-    const page = await pdf.getPage(1);
+    const page = await pdf.getPage(number);
     const viewport = page.getViewport({ scale: getScale(page.getViewport({ scale: 1 })) });
     const canvas = document.createElement('canvas');
     canvas.width = viewport.width;
     canvas.height = viewport.height;
     await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-    return { canvas, pages: pdf.numPages };
+    pdf.destroy();
+    return canvas;
 }
 
 let pdfRun = 0;
@@ -1204,7 +1125,7 @@ async function loadPdf(file) {
     const run = ++pdfRun;
     setStatus('Reading PDF…');
     try {
-        const { canvas } = await drawPdfPage(file, () => 5); // about 360 DPI on A4
+        const canvas = await drawPdfPage(file, () => 5); // about 360 DPI on A4
 
         if (run !== pdfRun) return; // another PDF was chosen meanwhile
         cachedSourceCanvas = canvas;
@@ -1221,164 +1142,17 @@ async function loadPdf(file) {
 
 // ---- Certificates ----
 
+// Loading them, one or many, is in batch.js; cleaning them is in certificate.js
 const turnBtn = document.getElementById('turn-btn');
-const SCAN_LIMIT = 3700; // longest side worked with, a little more than A4 at 300 DPI
-let certificateRun = 0;
-
-async function loadCertificate(file) {
-    const isPdf = file.type === 'application/pdf';
-    if (!isPdf && !file.type.startsWith('image/')) {
-        alert('Please choose an image or PDF file.');
-        return;
-    }
-    const run = ++certificateRun;
-    setStatus('Polishing the scan…');
-    try {
-        let scan, pages = 1;
-        if (isPdf) {
-            const drawn = await drawPdfPage(file, size => SCAN_LIMIT / Math.max(size.width, size.height));
-            ({ canvas: scan, pages } = drawn);
-        } else {
-            const image = await createImageBitmap(file);
-            const scale = Math.min(1, SCAN_LIMIT / Math.max(image.width, image.height));
-            scan = document.createElement('canvas');
-            scan.width = Math.round(image.width * scale);
-            scan.height = Math.round(image.height * scale);
-            const ctx = scan.getContext('2d');
-            ctx.imageSmoothingQuality = 'high';
-            ctx.drawImage(image, 0, 0, scan.width, scan.height);
-            image.close();
-        }
-        await new Promise(resolve => setTimeout(resolve, 30)); // let the status show first
-        if (run !== certificateRun) return; // another file was chosen meanwhile
-        const notes = prepareCertificate(scan, file.name);
-        if (pages > 1) notes.unshift(`Page 1 of ${pages} only`);
-        refreshUI();
-        showNote(notes.join(' · '));
-    } catch (error) {
-        console.error(error);
-        if (run !== certificateRun) return;
-        alert('This file could not be opened. Try a JPG, PNG or PDF.');
-        refreshUI();
-    }
-}
-
-function quarterTurn(source) {
-    const canvas = document.createElement('canvas');
-    canvas.width = source.height;
-    canvas.height = source.width;
-    const ctx = canvas.getContext('2d');
-    ctx.translate(canvas.width, 0);
-    ctx.rotate(Math.PI / 2);
-    ctx.drawImage(source, 0, 0);
-    return canvas;
-}
-
-// White space around a scan, so that turning it cuts nothing off
-function withWhiteEdge(source) {
-    const edge = Math.round(Math.max(source.width, source.height) * 0.06);
-    const canvas = document.createElement('canvas');
-    canvas.width = source.width + edge * 2;
-    canvas.height = source.height + edge * 2;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(source, edge, edge);
-    return canvas;
-}
-
-// Cleans, straightens and places a scan. Returns short notes on what was done.
-function prepareCertificate(scan, name, findDirection = true) {
-    const notes = [];
-    let { canvas: clean, removed } = cleanScan(scan);
-    const page = { x: 0, y: 0, w: clean.width, h: clean.height };
-    const tilt = detectTilt(clean, page); // the same for a sideways page
-    if (findDirection && isSideways(clean, tilt ?? 0)) {
-        scan = quarterTurn(scan);
-        clean = quarterTurn(clean);
-        notes.push('Turned upright');
-    }
-
-    currentMode = 'certificate';
-    activeSide = 'front';
-    draftTuning = false;
-    const fields = certificateSettings.front;
-    // The page is straight from the start, and Reset brings it back to that
-    const level = tilt === null || Math.abs(tilt) < 0.05 ? 0 : Number((-tilt).toFixed(1));
-    fields.x.value = fields.y.value = 0;
-    fields.w.value = fields.h.value = 100;
-    fields.r.value = fields.r.defaultValue = level;
-    fields.polish.value = fields.cut.value = 1;
-    fields.crop.value = null;
-    tuning.certificate.front = newTune();
-    const withoutLine = cutBottomLine(clean, level);
-    certificate = {
-        name, scan,
-        original: withWhiteEdge(scan),
-        whole: fitCertificate(scan, withWhiteEdge(clean)),
-        cut: withoutLine && fitCertificate(scan, withWhiteEdge(withoutLine))
-    };
-    editHistory.certificate = { undo: [], redo: [], current: takeSnapshot('certificate') };
-
-    if (tilt === null) notes.push('Check the tilt');
-    else if (level) notes.push(`Straightened ${Math.abs(level)}°`);
-    if (removed) notes.push('Margin marks removed');
-    if (withoutLine) notes.push('Bottom line cut');
-    return notes;
-}
-
-const PAGE_MARGIN = 40; // white left around the certificate, a little over 3 mm
-
-const fullPageScale = ({ w, h }) => Math.min((A4_WIDTH - PAGE_MARGIN * 2) / w, (A4_HEIGHT - PAGE_MARGIN * 2) / h);
-
-// Places the printed part of the page in the middle of the A4 sheet, at its real size
-// where possible, so that nothing at the edges is lost
-function fitCertificate(scan, clean) {
-    const whole = { x: 0, y: 0, w: clean.width, h: clean.height };
-    const straight = straighten('front', clean, whole);
-    const print = findPrint(straight.source) || straight.crop;
-    const ratio = whole.w / straight.crop.w; // the straightened copy may be smaller
-    const content = { x: print.x * ratio, y: print.y * ratio, w: print.w * ratio, h: print.h * ratio };
-    let scale = fullPageScale(content);
-    let top = (A4_HEIGHT - content.h * scale) / 2;
-
-    // A scan in the shape of an A4 sheet shows the real size, and a short text stays at the top
-    if (Math.abs(scan.height / scan.width / (A4_HEIGHT / A4_WIDTH) - 1) < 0.06) {
-        scale = Math.min(scale, A4_HEIGHT / scan.height * 1.2);
-        const length = content.h * scale;
-        top = (A4_HEIGHT - length) / 2;
-        if (length < A4_HEIGHT * 0.85) {
-            const edge = (whole.h - scan.height) / 2;
-            top = clamp((content.y - edge) * scale, PAGE_MARGIN, A4_HEIGHT - PAGE_MARGIN - length);
-        }
-    }
-    const inset = {
-        left: content.x / whole.w,
-        top: content.y / whole.h,
-        right: 1 - (content.x + content.w) / whole.w,
-        bottom: 1 - (content.y + content.h) / whole.h
-    };
-    const base = {
-        x: (A4_WIDTH - content.w * scale) / 2 - content.x * scale,
-        y: top - content.y * scale,
-        w: whole.w * scale,
-        h: whole.h * scale
-    };
-    return { clean, base, inset };
-}
-
-turnBtn.addEventListener('click', () => {
-    if (!certificate) return;
-    const notes = prepareCertificate(quarterTurn(certificate.scan), certificate.name, false);
-    refreshUI();
-    showNote(notes.join(' · '));
-});
+turnBtn.addEventListener('click', turnScan);
 
 const certificatePage = () => (certificateSettings.front.cut.value && certificate.cut) || certificate.whole;
 
+const shownPage = () => certificateSettings.front.polish.value ? certificatePage().clean : certificate.original;
+
 // Draws the straightened page, or the given part of it, into a rectangle on the sheet
 function drawPage(ctx, part, to) {
-    const source = certificateSettings.front.polish.value ? certificatePage().clean : certificate.original;
+    const source = withoutErased(shownPage());
     const { source: straight, crop } = straighten('front', source, { x: 0, y: 0, w: source.width, h: source.height });
     const from = part
         ? { x: part.x * crop.w, y: part.y * crop.h, w: part.w * crop.w, h: part.h * crop.h }
@@ -1429,7 +1203,7 @@ function showCropTool() {
     ['crop-apply', 'crop-cancel'].forEach(id => { document.getElementById(id).hidden = !cropping; });
     cropBox.hidden = !cropping;
     if (!cropping) return;
-    ['turn-btn', 'clear-btn'].forEach(id => { document.getElementById(id).hidden = true; });
+    ['turn-btn', 'clear-btn', 'erase-btn'].forEach(id => { document.getElementById(id).hidden = true; });
     document.querySelector('.text-btn[data-pick="certificate"]').hidden = true;
     controls.inert = true;
     downloadBtn.disabled = true;
@@ -1516,6 +1290,225 @@ window.addEventListener('keydown', (e) => {
     });
     ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(name => {
         cropBox.addEventListener(name, () => { drag = null; });
+    });
+}
+
+// ---- Erasing marks from a certificate ----
+
+const eraseBtn = document.getElementById('erase-btn');
+const eraseLayer = document.getElementById('erase-layer');
+const eraseSize = document.getElementById('erase-size');
+const brushRing = document.getElementById('brush-ring');
+let erasing = false;
+let stroke = null; // the stroke being drawn
+
+// Small copies of the pages, to look up the color around a mark quickly
+const pageColors = new WeakMap();
+
+function colorsOf(page) {
+    if (!pageColors.has(page)) {
+        const scale = Math.min(1, 1250 / Math.max(page.width, page.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(page.width * scale);
+        canvas.height = Math.round(page.height * scale);
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(page, 0, 0, canvas.width, canvas.height);
+        pageColors.set(page, { scale, pixels: ctx.getImageData(0, 0, canvas.width, canvas.height) });
+    }
+    return pageColors.get(page);
+}
+
+// What to paint over a spot: the paper or the watermark around it, never the dark ink
+function colorAround(page, x, y, radius) {
+    const { scale, pixels: { data, width, height } } = colorsOf(page);
+    const light = [];
+    for (let i = 0; i < 48; i++) {
+        const reach = radius * scale * 1.25 + (i % 2 ? 2 : 5);
+        const u = Math.round(x * scale + Math.cos(i * Math.PI / 24) * reach);
+        const v = Math.round(y * scale + Math.sin(i * Math.PI / 24) * reach);
+        if (u < 0 || v < 0 || u >= width || v >= height) continue;
+        const p = (v * width + u) * 4;
+        const color = [data[p], data[p + 1], data[p + 2]];
+        if (Math.max(...color) >= 190) light.push(color);
+    }
+    if (light.length < 12) return '#ffffff';
+    // The most common color wins, so the blurry edges of nearby letters don't mix in
+    let alike = [];
+    light.forEach(a => {
+        const group = light.filter(b => a.every((value, c) => Math.abs(value - b[c]) < 24));
+        if (group.length > alike.length) alike = group;
+    });
+    const color = [0, 1, 2].map(c => Math.round(alike.reduce((total, one) => total + one[c], 0) / alike.length));
+    return Math.min(...color) > 232 ? '#ffffff' : `rgb(${color.join()})`;
+}
+
+// Goes along a stroke from one of its points on. Calls dab(x, y, radius, color) in page pixels.
+function followStroke({ size, points }, page, first, dab) {
+    const radius = size * page.width / 2;
+    const at = i => ({ x: points[i * 2] * page.width, y: points[i * 2 + 1] * page.height });
+    for (let i = first; i < points.length / 2; i++) {
+        const to = at(i), from = i ? at(i - 1) : to;
+        const steps = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / (radius * 0.5)));
+        for (let s = 1; s <= steps; s++) {
+            const x = from.x + (to.x - from.x) * s / steps, y = from.y + (to.y - from.y) * s / steps;
+            dab(x, y, radius, colorAround(page, x, y, radius));
+        }
+    }
+}
+
+function paintDot(ctx, x, y, radius, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+}
+
+let erasedCache = null; // { page, strokes, keys, canvas }
+
+// The page with all eraser strokes applied
+function withoutErased(page) {
+    const strokes = certificateSettings.front.erase.value;
+    if (!strokes.length) return page;
+    if (erasedCache?.page === page && erasedCache.strokes === strokes) return erasedCache.canvas;
+
+    // Usually there is just one stroke more than last time
+    const keys = strokes.map(s => JSON.stringify(s));
+    const reuse = erasedCache?.page === page && erasedCache.keys.every((key, i) => key === keys[i]);
+    let canvas = erasedCache?.canvas;
+    if (!reuse) {
+        canvas = document.createElement('canvas');
+        canvas.width = page.width;
+        canvas.height = page.height;
+        canvas.getContext('2d').drawImage(page, 0, 0);
+    }
+    const ctx = canvas.getContext('2d');
+    strokes.slice(reuse ? erasedCache.keys.length : 0).forEach(s => {
+        followStroke(s, page, 0, (...dot) => paintDot(ctx, ...dot));
+    });
+    erasedCache = { page, strokes, keys, canvas };
+    straightCache.front = tunedCache.front = null; // made from the canvas as it was before
+    return canvas;
+}
+
+// How the page lies on the sheet: converts between A4 pixels and page pixels
+function pageMapping() {
+    const { img } = layout.front;
+    const page = certificate.original;
+    const part = certificateSettings.front.crop.value || { x: 0, y: 0, w: 1, h: 1 };
+    const scaleX = img.w / (part.w * page.width), scaleY = img.h / (part.h * page.height);
+    const angle = getRotation('front') * Math.PI / 180;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    const middle = { x: page.width / 2, y: page.height / 2 };
+    return {
+        scale: Math.sqrt(scaleX * scaleY),
+        toPage(x, y) {
+            const dx = (x - img.x) / scaleX + part.x * page.width - middle.x;
+            const dy = (y - img.y) / scaleY + part.y * page.height - middle.y;
+            return { x: middle.x + dx * cos + dy * sin, y: middle.y - dx * sin + dy * cos };
+        },
+        toSheet(x, y) {
+            const dx = x - middle.x, dy = y - middle.y;
+            return {
+                x: img.x + (middle.x + dx * cos - dy * sin - part.x * page.width) * scaleX,
+                y: img.y + (middle.y + dx * sin + dy * cos - part.y * page.height) * scaleY
+            };
+        }
+    };
+}
+
+// Shows the brush and its size while erasing, and the usual buttons otherwise
+function showEraser() {
+    const single = currentMode === 'certificate' && isReady();
+    eraseBtn.hidden = !single || erasing || !!cropping;
+    document.getElementById('erase-tools').hidden = !erasing;
+    eraseLayer.hidden = !erasing;
+    if (single && !cropping) {
+        [cropBtn, turnBtn, document.getElementById('clear-btn'), document.querySelector('.text-btn[data-pick="certificate"]')]
+            .forEach(button => { button.hidden = erasing; });
+    }
+}
+
+function setErasing(on) {
+    if (on && !certificate) return;
+    erasing = on;
+    stroke = null;
+    showEraser();
+    showNote(on ? 'Brush over a mark to erase it' : '');
+    if (on) placeRing(A4_WIDTH / 2, A4_HEIGHT / 2);
+    render();
+}
+
+function placeRing(x, y) {
+    brushRing.style.left = `${x / A4_WIDTH * 100}%`;
+    brushRing.style.top = `${y / A4_HEIGHT * 100}%`;
+    brushRing.style.width = `${eraseSize.value / A4_WIDTH * 100}%`;
+}
+
+function setBrushSize(size) {
+    eraseSize.value = size;
+    brushRing.style.width = `${eraseSize.value / A4_WIDTH * 100}%`;
+}
+
+eraseBtn.addEventListener('click', () => setErasing(true));
+document.getElementById('erase-done').addEventListener('click', () => setErasing(false));
+eraseSize.addEventListener('input', () => placeRing(A4_WIDTH / 2, A4_HEIGHT / 2)); // shows the size on the page
+
+window.addEventListener('keydown', (e) => {
+    if (!erasing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === '[') setBrushSize(eraseSize.value * 0.8);
+    else if (e.key === ']') setBrushSize(eraseSize.value * 1.25);
+    else if (e.key === 'Escape') setErasing(false);
+    else return;
+    e.preventDefault();
+});
+
+{
+    const sheetPoint = (e) => {
+        const rect = eraseLayer.getBoundingClientRect();
+        return { x: (e.clientX - rect.left) / rect.width * A4_WIDTH, y: (e.clientY - rect.top) / rect.height * A4_HEIGHT };
+    };
+
+    // Adds a point and shows the result at once; the page itself is redone when the stroke ends
+    const extend = (e) => {
+        const { x, y } = sheetPoint(e);
+        const { mapping, page, points } = stroke;
+        const spot = mapping.toPage(x, y);
+        const short = value => Math.round(value * 1e5) / 1e5;
+        points.push(short(spot.x / page.width), short(spot.y / page.height));
+        const ctx = previewCanvas.getContext('2d');
+        const zoom = previewCanvas.width / A4_WIDTH;
+        followStroke(stroke, page, points.length / 2 - 1, (px, py, radius, color) => {
+            const on = mapping.toSheet(px, py);
+            paintDot(ctx, on.x * zoom, on.y * zoom, radius * mapping.scale * zoom, color);
+        });
+    };
+
+    eraseLayer.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || stroke) return;
+        e.preventDefault();
+        if (renderFrame !== null) render();
+        eraseLayer.setPointerCapture(e.pointerId);
+        const mapping = pageMapping(), page = shownPage();
+        stroke = { mapping, page, pointer: e.pointerId, size: eraseSize.value / mapping.scale / page.width, points: [] };
+        const { x, y } = sheetPoint(e);
+        placeRing(x, y);
+        extend(e);
+    });
+    eraseLayer.addEventListener('pointermove', (e) => {
+        if (stroke && e.pointerId !== stroke.pointer) return;
+        const { x, y } = sheetPoint(e);
+        placeRing(x, y);
+        if (stroke) (e.getCoalescedEvents?.() || []).concat(e).forEach(extend);
+    });
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(name => {
+        eraseLayer.addEventListener(name, (e) => {
+            if (!stroke || e.pointerId !== stroke.pointer) return;
+            const { size, points } = stroke;
+            stroke = null;
+            const { erase } = certificateSettings.front;
+            erase.value = [...erase.value, { size, points }];
+            requestUpdate();
+        });
     });
 }
 
@@ -1743,31 +1736,25 @@ async function withPrintSize(blob) {
     return new Blob([jpeg.subarray(0, 2), new Uint8Array(jfif), jpeg.subarray(rest)], { type: 'image/jpeg' });
 }
 
-async function optimizeAndGenerateBlob() {
-    clearTimeout(debounceTimer);
-    const run = ++outputVersion;
-    outputDirty = true;
-    if (draftTuning) {
-        draftTuning = false;
-        render();
-    }
-    
-    // Binary search for quality
+const TARGET_MIN = 800 * 1024;
+const TARGET_MAX = 1000 * 1024;
+
+// Finds the JPEG quality that gives the right file size. Returns { blob, quality },
+// or null as soon as the result is no longer wanted.
+async function encodeSheet(canvas, isWanted) {
     let minQ = 0.1;
     let maxQ = 1.0;
     let currentQ = 0.8;
     let bestBlob = null;
     let iterations = 0;
-    const TARGET_MIN = 800 * 1024;
-    const TARGET_MAX = 1000 * 1024;
 
     while (iterations < 10) {
-        const blob = await new Promise(resolve => renderCanvas.toBlob(resolve, 'image/jpeg', currentQ));
-        if (run !== outputVersion) return; // the preview changed meanwhile, a newer run takes over
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', currentQ));
+        if (!isWanted()) return null;
         const size = blob.size;
-        
+
         bestBlob = blob; // Keep latest as fallback
-        
+
         if (size >= TARGET_MIN && size <= TARGET_MAX) {
             // Found perfect size
             break;
@@ -1781,41 +1768,70 @@ async function optimizeAndGenerateBlob() {
         iterations++;
     }
 
-    const stamped = await withPrintSize(bestBlob);
-    if (run !== outputVersion) return;
-    finalJpegBlob = stamped;
-    outputDirty = false;
-    const size = finalJpegBlob.size;
-    const summary = `${Math.round(size / 1024)} KB, quality ${Math.round(currentQ * 100)}%`;
-    if (size < TARGET_MIN) setStatus(`${summary}\nBelow the 800 KB target`, true);
-    else if (size > TARGET_MAX) setStatus(`${summary}\nAbove the 1000 KB target`, true);
+    const blob = await withPrintSize(bestBlob);
+    return isWanted() ? { blob, quality: currentQ } : null;
+}
+
+function showSize({ blob, quality }) {
+    const summary = `${Math.round(blob.size / 1024)} KB, quality ${Math.round(quality * 100)}%`;
+    if (blob.size < TARGET_MIN) setStatus(`${summary}\nBelow the 800 KB target`, true);
+    else if (blob.size > TARGET_MAX) setStatus(`${summary}\nAbove the 1000 KB target`, true);
     else setStatus(summary);
 }
 
+async function optimizeAndGenerateBlob() {
+    clearTimeout(debounceTimer);
+    const run = ++outputVersion;
+    outputDirty = true;
+    if (draftTuning) {
+        draftTuning = false;
+        render();
+    }
+
+    const output = await encodeSheet(renderCanvas, () => run === outputVersion);
+    if (!output) return; // the preview changed meanwhile, a newer run takes over
+    finalJpegBlob = output.blob;
+    outputDirty = false;
+    showSize(output);
+    if (currentMode === 'certificate') scanFinished(output);
+}
+
 // Online: same name as the PDF. Others: name of the certificate or front photo plus "-A4".
+const baseName = name => name.replace(/\.[^.]+$/, '');
+
 function outputName() {
-    const baseName = name => name.replace(/\.[^.]+$/, '');
     if (currentMode === 'online') return `${baseName(pdfName)}.jpeg`;
     return `${baseName(currentMode === 'certificate' ? certificate.name : frontName)}-A4.jpeg`;
 }
 
-downloadBtn.addEventListener('click', async () => {
-    // Make sure the very latest adjustments are in the saved file
-    downloadBtn.disabled = true;
-    while (outputDirty) {
-        if (renderFrame !== null) render();
-        await optimizeAndGenerateBlob();
-    }
-    downloadBtn.disabled = !isComplete();
-    if (!finalJpegBlob) return;
-    const url = URL.createObjectURL(finalJpegBlob);
+function saveFile(blob, name) {
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = outputName();
+    a.download = name;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-});
+}
+
+// Makes sure the very latest adjustments are in the file to save
+async function finishOutput() {
+    while (outputDirty) {
+        if (renderFrame !== null) render();
+        await optimizeAndGenerateBlob();
+    }
+}
+
+async function saveOne() {
+    downloadBtn.disabled = saveOneBtn.disabled = true;
+    await finishOutput();
+    downloadBtn.disabled = !isComplete();
+    showBatch();
+    if (finalJpegBlob) saveFile(finalJpegBlob, outputName());
+}
+
+downloadBtn.addEventListener('click', () => isBatch() ? saveAll() : saveOne());
+saveOneBtn.addEventListener('click', saveOne);
 
 refreshUI();
