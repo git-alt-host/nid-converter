@@ -71,6 +71,7 @@ h2 {
     flex: 1;
     padding: 5px 0;
     border-radius: 5px;
+    font-size: 13px;
     color: var(--muted);
 }
 
@@ -100,6 +101,8 @@ section {
     align-items: center;
     margin-bottom: clamp(4px, 1.3cqh, 16px);
 }
+
+#position-title { margin-right: auto; }
 
 .tabs { display: flex; gap: 16px; margin-right: auto; }
 
@@ -387,7 +390,7 @@ footer {
     color: var(--muted);
 }
 
-.upload-box[data-pick="pdf"] {
+.upload-box[data-pick="pdf"], .upload-box[data-pick="certificate"] {
     inset: 4.3% 6%;
     border-radius: 8px;
 }
@@ -496,11 +499,9 @@ footer {
 .guide.x { top: 0; bottom: 0; width: 2px; margin-left: -1px; }
 .guide.y { left: 0; right: 0; height: 2px; margin-top: -1px; }
 
-/* Short windows: title beside the switch, file size on one line */
+/* Short windows: no title above the switch, file size on one line */
 @container (max-height: 700px) {
-    header { display: flex; align-items: center; gap: 12px; }
-    h1 { margin: 0; font-size: 14px; line-height: 1.2; }
-    .segmented { flex: 1; font-size: 13px; }
+    h1 { display: none; }
     #size-info { height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pad { width: 94px; height: 94px; }
     .pad button { width: 30px; height: 30px; }

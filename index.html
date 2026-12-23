@@ -17,9 +17,10 @@
     <aside class="sidebar">
         <header>
             <h1>NID Converter</h1>
-            <div class="segmented" id="mode-switch" role="group" aria-label="Card type">
+            <div class="segmented" id="mode-switch" role="group" aria-label="Document type">
                 <button data-mode="online">Online card</button>
                 <button data-mode="smart">Smart card</button>
+                <button data-mode="certificate">Certificate</button>
             </div>
         </header>
 
@@ -27,6 +28,7 @@
         <div class="controls" id="controls">
             <section>
                 <div class="section-head">
+                    <h2 id="position-title" hidden>Position</h2>
                     <div class="tabs" id="side-switch" role="group" aria-label="Card side">
                         <button data-side="front">Front</button>
                         <button data-side="back">Back</button>
@@ -85,6 +87,10 @@
                     <input type="checkbox" id="tune-both" checked>
                     Apply to both sides
                 </label>
+                <label class="check-row" title="Turn off to compare with the scan as it came in" hidden>
+                    <input type="checkbox" id="polish" checked>
+                    Auto polish
+                </label>
             </section>
         </div>
 
@@ -99,7 +105,9 @@
             <div class="page-bar">
                 <span id="page-label"></span>
                 <button class="text-btn" id="align-btn" title="Straighten, size and position both cards">Auto-align</button>
+                <button class="text-btn" id="turn-btn" title="Turn the page a quarter to the right">Turn 90°</button>
                 <button class="text-btn" data-pick="pdf">Replace PDF</button>
+                <button class="text-btn" data-pick="certificate">Replace scan</button>
                 <button class="text-btn" data-pick="front">Replace front</button>
                 <button class="text-btn" data-pick="back">Replace back</button>
                 <button class="text-btn" id="clear-btn">Clear</button>
@@ -121,6 +129,10 @@
                     <strong>NID PDF</strong>
                     <span>Drop the file here, or click to choose</span>
                 </button>
+                <button class="upload-box" data-pick="certificate">
+                    <strong>Birth or death certificate</strong>
+                    <span>Drop the scan here, or click to choose. JPG, PNG or PDF</span>
+                </button>
                 <button class="upload-box" data-pick="front">
                     <strong>Front image</strong>
                     <span>Drop the photo here, or click to choose</span>
@@ -134,12 +146,14 @@
     </main>
 
     <input type="file" id="file-input-pdf" accept="application/pdf" hidden>
+    <input type="file" id="file-input-certificate" accept="image/*,application/pdf" hidden>
     <input type="file" id="file-input-front" accept="image/*" hidden>
     <input type="file" id="file-input-back" accept="image/*" hidden>
 
     <!-- Hidden canvas for actual high-res rendering -->
     <canvas id="render-canvas" hidden></canvas>
 
+    <script src="certificate.js"></script>
     <script src="main.js"></script>
 </body>
 

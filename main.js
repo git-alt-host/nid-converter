@@ -27,6 +27,12 @@ const fieldDefs = {
         ['h', 'Height %', 0.5, 0.5, 100, 100],
         ['z', 'Zoom', 0.01, 0.01, 1.04, 1.04],
         ['r', 'Rotate °', 0.1, 0.1, 0, 0]
+    ],
+    // One page instead of two cards: it uses the front side only
+    certificate: [
+        ['w', 'Width %', 0.5, 0.5, 100, 100],
+        ['h', 'Height %', 0.5, 0.5, 100, 100],
+        ['r', 'Rotate °', 0.1, 0.1, 0, 0]
     ]
 };
 
@@ -65,6 +71,12 @@ const smartSettings = {
     front: { x: { value: 0 }, y: { value: 0 }, ...buildFields('smart', 'front') },
     back: { x: { value: 0 }, y: { value: 0 }, ...buildFields('smart', 'back') }
 };
+// polish: 1 shows the cleaned-up scan, 0 the scan as it came in
+const certificateSettings = {
+    front: { x: { value: 0 }, y: { value: 0 }, polish: { value: 1 }, ...buildFields('certificate', 'front') }
+};
+const fieldGroups = { online: settings, smart: smartSettings, certificate: certificateSettings };
+const sidesOf = mode => mode === 'certificate' ? ['front'] : ['front', 'back'];
 
 // Where each online card sits on the page. Same {value} shape as the smart inputs,
 // so both modes share the drag/stretch code: x/y = offset in A4 pixels, w/h = stretch in %.
@@ -74,7 +86,8 @@ const onlinePlacement = { front: newPlacement(), back: newPlacement() };
 const newTune = () => ({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, sharpness: 0 });
 const tuning = {
     online: { front: newTune(), back: newTune() },
-    smart: { front: newTune(), back: newTune() }
+    smart: { front: newTune(), back: newTune() },
+    certificate: { front: newTune() }
 };
 
 // Geometry of the last draw, per card, in A4 pixels: { win, base, img, inset }
@@ -87,15 +100,19 @@ let cachedSourceCanvas = null; // rendered PDF page
 let pdfName = '';
 const smartImages = { front: null, back: null };
 let frontName = ''; // file name of the front photo, used for the saved file
+// { name, scan, original, clean, base, inset }: the scan as loaded, both versions of it
+// with white space around, and where the page goes on the A4 sheet
+let certificate = null;
 
 let currentMode = 'online';
 let activeSide = 'front';
 
 function hasCard(side) {
+    if (currentMode === 'certificate') return side === 'front' && !!certificate;
     return currentMode === 'online' ? !!cachedSourceCanvas : !!smartImages[side];
 }
 const isReady = () => hasCard('front') || hasCard('back');
-const isComplete = () => hasCard('front') && hasCard('back');
+const isComplete = () => sidesOf(currentMode).every(hasCard);
 
 function setStatus(text, warn = false) {
     sizeInfo.innerText = text;
@@ -104,8 +121,12 @@ function setStatus(text, warn = false) {
 
 function defaultPageLabel() {
     if (!isReady()) return 'A4 page';
+    if (currentMode === 'certificate') return certificate.name;
     return currentMode === 'online' ? pdfName : '';
 }
+
+// Which mode each kind of file belongs to
+const pickModes = { pdf: 'online', front: 'smart', back: 'smart', certificate: 'certificate' };
 
 // Brings the whole interface in line with the current mode and loaded files
 function refreshUI() {
@@ -116,12 +137,19 @@ function refreshUI() {
     // An upload box shows while its slot is empty, a replace button once it is filled
     document.querySelectorAll('[data-pick]').forEach(el => {
         const pick = el.dataset.pick;
-        const inMode = (pick === 'pdf') === (currentMode === 'online');
-        const filled = hasCard(pick === 'pdf' ? 'front' : pick);
+        const inMode = pickModes[pick] === currentMode;
+        const filled = hasCard(pick === 'back' ? 'back' : 'front');
         el.hidden = !inMode || filled === el.classList.contains('upload-box');
     });
     document.getElementById('clear-btn').hidden = !isReady();
-    alignBtn.hidden = !isReady();
+    const single = currentMode === 'certificate';
+    alignBtn.hidden = !isReady() || single; // a certificate is aligned as it loads
+    turnBtn.hidden = !isReady() || !single;
+    document.getElementById('side-switch').hidden = single;
+    document.getElementById('position-title').hidden = !single;
+    tuneBoth.parentElement.hidden = single;
+    polishBox.parentElement.hidden = !single;
+    if (single) activeSide = 'front';
     showNote('');
 
     if (!hasCard(activeSide) && isReady()) activeSide = activeSide === 'front' ? 'back' : 'front';
@@ -149,6 +177,7 @@ document.querySelectorAll('#mode-switch button').forEach(btn => {
 
 document.getElementById('clear-btn').addEventListener('click', () => {
     if (currentMode === 'online') cachedSourceCanvas = null;
+    else if (currentMode === 'certificate') certificate = null;
     else smartImages.front = smartImages.back = null;
     refreshUI();
 });
@@ -158,6 +187,7 @@ document.getElementById('clear-btn').addEventListener('click', () => {
 function loadFile(pick, file) {
     if (!file) return;
     if (pick === 'pdf') loadPdf(file);
+    else if (pick === 'certificate') loadCertificate(file);
     else loadSmartImage(file, pick);
 }
 
@@ -165,7 +195,7 @@ document.querySelectorAll('[data-pick]').forEach(el => {
     el.addEventListener('click', () => document.getElementById(`file-input-${el.dataset.pick}`).click());
 });
 
-['pdf', 'front', 'back'].forEach(pick => {
+Object.keys(pickModes).forEach(pick => {
     const input = document.getElementById(`file-input-${pick}`);
     input.addEventListener('change', () => {
         loadFile(pick, input.files[0]);
@@ -173,9 +203,10 @@ document.querySelectorAll('[data-pick]').forEach(el => {
     });
 });
 
-// The slot under the pointer: the whole page for a PDF, its upper or lower half for photos
+// The slot under the pointer: the whole page for a PDF or certificate, its upper or lower half for photos
 function dropTarget(e) {
     if (currentMode === 'online') return 'pdf';
+    if (currentMode === 'certificate') return 'certificate';
     const rect = stage.getBoundingClientRect();
     const frames = smartFrames();
     const middle = (frames.front.y + frames.front.h + frames.back.y) / 2 / A4_HEIGHT;
@@ -184,7 +215,7 @@ function dropTarget(e) {
 
 function highlightDrop(pick) {
     uploadBoxes.forEach(b => b.classList.toggle('dragover', b.dataset.pick === pick));
-    cardBoxes.forEach(b => b.classList.toggle('dragover', pick === 'pdf' || b.dataset.side === pick));
+    cardBoxes.forEach(b => b.classList.toggle('dragover', pick === 'pdf' || pick === 'certificate' || b.dataset.side === pick));
 }
 
 // Catch drops everywhere, so a near miss doesn't make the browser open the file
@@ -273,6 +304,7 @@ function render() {
 
     layout.front = layout.back = null;
     if (currentMode === 'smart') drawSmartImages(ctx);
+    else if (currentMode === 'certificate') { if (certificate) drawCertificate(ctx); }
     else if (cachedSourceCanvas) drawCroppedImages(ctx, cachedSourceCanvas);
 
     previewCanvas.width = Math.round(A4_WIDTH / 3);
@@ -300,8 +332,8 @@ function requestUpdate() {
     }, 500);
 }
 
-[settings, smartSettings].forEach(group => {
-    [group.front, group.back].forEach(card => {
+Object.values(fieldGroups).forEach(group => {
+    Object.values(group).forEach(card => {
         Object.values(card).forEach(input => input.addEventListener?.('input', requestUpdate));
     });
 });
@@ -315,7 +347,7 @@ const num = (value, fallback) => {
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
 function getPlacement(side) {
-    return (currentMode === 'smart' ? smartSettings : onlinePlacement)[side];
+    return (currentMode === 'online' ? onlinePlacement : fieldGroups[currentMode])[side];
 }
 
 // Apply a card's offset and stretch to its base rectangle (offsets are from its center)
@@ -459,7 +491,7 @@ const SNAP_REACH = 6; // screen pixels
 const MAX_ROTATION = 45;
 
 function rotationInput(side) {
-    return (currentMode === 'online' ? settings : smartSettings)[side].r;
+    return fieldGroups[currentMode][side].r;
 }
 
 function getRotation(side) {
@@ -474,7 +506,7 @@ function setRotation(side, degrees) {
 
 // Tilt belongs to one scan, so a new file starts straight
 function clearRotation(mode, sides) {
-    const group = mode === 'online' ? settings : smartSettings;
+    const group = fieldGroups[mode];
     sides.forEach(side => { group[side].r.value = 0; });
     editHistory[mode].current = takeSnapshot(mode); // not an undo step of its own
 }
@@ -483,7 +515,7 @@ function clearRotation(mode, sides) {
 let levelTimer;
 ['front', 'back'].forEach(side => {
     const box = [...cardBoxes].find(b => b.dataset.side === side);
-    [settings, smartSettings].forEach(group => group[side].r.addEventListener('input', () => {
+    Object.values(fieldGroups).filter(group => group[side]).forEach(group => group[side].r.addEventListener('input', () => {
         draftTuning = true; // keep turning smooth when the image is also tuned
         cardBoxes.forEach(b => b.classList.toggle('leveling', b === box));
         clearTimeout(levelTimer);
@@ -499,11 +531,13 @@ function straighten(side, source, crop) {
     const angle = getRotation(side);
     if (angle === 0) return { source, crop };
 
-    const key = JSON.stringify([angle, crop]);
+    // A whole page has more detail to keep, but turns smoothly only as a smaller draft
+    const limit = currentMode !== 'certificate' ? 3000 : draftTuning ? 1200 : 4200;
+    const scale = Math.min(1, limit / Math.max(crop.w, crop.h));
+    const key = JSON.stringify([angle, crop, scale]);
     const cached = straightCache[side];
     if (cached && cached.original === source && cached.key === key) return cached.result;
 
-    const scale = Math.min(1, 3000 / Math.max(crop.w, crop.h));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(crop.w * scale));
     canvas.height = Math.max(1, Math.round(crop.h * scale));
@@ -601,8 +635,9 @@ cardBoxes.forEach(el => {
 });
 
 document.getElementById('position-reset').addEventListener('click', () => {
-    const group = currentMode === 'online' ? settings : smartSettings;
-    Object.values(group[activeSide]).forEach(input => { input.value = input.defaultValue ?? 0; });
+    Object.entries(fieldGroups[currentMode][activeSide]).forEach(([key, input]) => {
+        if (key !== 'polish') input.value = input.defaultValue ?? 0;
+    });
     if (currentMode === 'online') onlinePlacement[activeSide] = structuredClone(startPlacement[activeSide]);
     requestUpdate();
 });
@@ -892,18 +927,18 @@ alignBtn.addEventListener('click', () => {
 
 // ---- Undo and redo ----
 
+const historyGroups = mode => mode === 'online' ? [settings, onlinePlacement] : [fieldGroups[mode]];
+
 // Every adjustment of one mode as text, so two states are easy to compare
 function takeSnapshot(mode) {
-    const groups = mode === 'online' ? [settings, onlinePlacement] : [smartSettings];
-    const values = groups.map(group => ['front', 'back'].map(side =>
+    const values = historyGroups(mode).map(group => sidesOf(mode).map(side =>
         Object.fromEntries(Object.entries(group[side]).map(([key, field]) => [key, field.value]))));
     return JSON.stringify({ values, tune: tuning[mode] });
 }
 
 function applySnapshot(mode, text) {
     const { values, tune } = JSON.parse(text);
-    const groups = mode === 'online' ? [settings, onlinePlacement] : [smartSettings];
-    groups.forEach((group, g) => ['front', 'back'].forEach((side, i) => {
+    historyGroups(mode).forEach((group, g) => sidesOf(mode).forEach((side, i) => {
         Object.entries(values[g][i]).forEach(([key, value]) => { group[side][key].value = value; });
     }));
     tuning[mode] = tune;
@@ -912,7 +947,8 @@ function applySnapshot(mode, text) {
 const HISTORY_LIMIT = 100;
 const editHistory = {
     online: { undo: [], redo: [], current: takeSnapshot('online') },
-    smart: { undo: [], redo: [], current: takeSnapshot('smart') }
+    smart: { undo: [], redo: [], current: takeSnapshot('smart') },
+    certificate: { undo: [], redo: [], current: takeSnapshot('certificate') }
 };
 
 function updateHistoryButtons() {
@@ -968,9 +1004,10 @@ window.addEventListener('keydown', (e) => {
 
 const tuneInputs = document.querySelectorAll('[data-tune]');
 const tuneBoth = document.getElementById('tune-both');
+const polishBox = document.getElementById('polish');
 let draftTuning = false; // low-res tuning while a slider moves, full quality once it settles
 
-const tuneSides = () => tuneBoth.checked ? ['front', 'back'] : [activeSide];
+const tuneSides = () => tuneBoth.checked ? sidesOf(currentMode) : [activeSide];
 
 function syncTuneInputs() {
     const values = tuning[currentMode][activeSide];
@@ -978,7 +1015,13 @@ function syncTuneInputs() {
         input.value = values[input.dataset.tune];
         input.nextElementSibling.value = input.value;
     });
+    polishBox.checked = certificateSettings.front.polish.value === 1;
 }
+
+polishBox.addEventListener('change', () => {
+    certificateSettings.front.polish.value = polishBox.checked ? 1 : 0;
+    requestUpdate();
+});
 
 tuneInputs.forEach(input => {
     input.addEventListener('input', () => {
@@ -993,6 +1036,7 @@ tuneInputs.forEach(input => {
 
 document.getElementById('tune-reset').addEventListener('click', () => {
     tuneSides().forEach(side => { tuning[currentMode][side] = newTune(); });
+    if (currentMode === 'certificate') certificateSettings.front.polish.value = 1;
     syncTuneInputs();
     requestUpdate();
 });
@@ -1009,7 +1053,8 @@ function getTunedSource(side, source, crop, keepPaperWhite) {
     const cached = tunedCache[side];
     if (cached && cached.source === source && cached.key === key) return cached.result;
 
-    const scale = Math.min(1, (draftTuning ? 1000 : 3000) / Math.max(crop.w, crop.h));
+    const full = currentMode === 'certificate' ? 4200 : 3000;
+    const scale = Math.min(1, (draftTuning ? 1000 : full) / Math.max(crop.w, crop.h));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(crop.w * scale));
     canvas.height = Math.max(1, Math.round(crop.h * scale));
@@ -1121,6 +1166,18 @@ function loadSmartImage(file, side) {
     reader.readAsDataURL(file);
 }
 
+// Draws the first page of a PDF; getScale picks the size from the page's own size in points
+async function drawPdfPage(file, getScale) {
+    const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    const page = await pdf.getPage(1);
+    const viewport = page.getViewport({ scale: getScale(page.getViewport({ scale: 1 })) });
+    const canvas = document.createElement('canvas');
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+    return { canvas, pages: pdf.numPages };
+}
+
 let pdfRun = 0;
 
 async function loadPdf(file) {
@@ -1131,15 +1188,7 @@ async function loadPdf(file) {
     const run = ++pdfRun;
     setStatus('Reading PDF…');
     try {
-        const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-        const page = await pdf.getPage(1);
-
-        // 5x scale is about 360 DPI on A4
-        const viewport = page.getViewport({ scale: 5.0 });
-        const canvas = document.createElement('canvas');
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+        const { canvas } = await drawPdfPage(file, () => 5); // about 360 DPI on A4
 
         if (run !== pdfRun) return; // another PDF was chosen meanwhile
         cachedSourceCanvas = canvas;
@@ -1152,6 +1201,161 @@ async function loadPdf(file) {
         alert('This PDF could not be opened.');
     }
     refreshUI();
+}
+
+// ---- Certificates ----
+
+const turnBtn = document.getElementById('turn-btn');
+const SCAN_LIMIT = 3700; // longest side worked with, a little more than A4 at 300 DPI
+let certificateRun = 0;
+
+async function loadCertificate(file) {
+    const isPdf = file.type === 'application/pdf';
+    if (!isPdf && !file.type.startsWith('image/')) {
+        alert('Please choose an image or PDF file.');
+        return;
+    }
+    const run = ++certificateRun;
+    setStatus('Polishing the scan…');
+    try {
+        let scan, pages = 1;
+        if (isPdf) {
+            const drawn = await drawPdfPage(file, size => SCAN_LIMIT / Math.max(size.width, size.height));
+            ({ canvas: scan, pages } = drawn);
+        } else {
+            const image = await createImageBitmap(file);
+            const scale = Math.min(1, SCAN_LIMIT / Math.max(image.width, image.height));
+            scan = document.createElement('canvas');
+            scan.width = Math.round(image.width * scale);
+            scan.height = Math.round(image.height * scale);
+            const ctx = scan.getContext('2d');
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(image, 0, 0, scan.width, scan.height);
+            image.close();
+        }
+        await new Promise(resolve => setTimeout(resolve, 30)); // let the status show first
+        if (run !== certificateRun) return; // another file was chosen meanwhile
+        const notes = prepareCertificate(scan, file.name);
+        if (pages > 1) notes.unshift(`Page 1 of ${pages} only`);
+        refreshUI();
+        showNote(notes.join(' · '));
+    } catch (error) {
+        console.error(error);
+        if (run !== certificateRun) return;
+        alert('This file could not be opened. Try a JPG, PNG or PDF.');
+        refreshUI();
+    }
+}
+
+function quarterTurn(source) {
+    const canvas = document.createElement('canvas');
+    canvas.width = source.height;
+    canvas.height = source.width;
+    const ctx = canvas.getContext('2d');
+    ctx.translate(canvas.width, 0);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(source, 0, 0);
+    return canvas;
+}
+
+// White space around a scan, so that turning it cuts nothing off
+function withWhiteEdge(source) {
+    const edge = Math.round(Math.max(source.width, source.height) * 0.06);
+    const canvas = document.createElement('canvas');
+    canvas.width = source.width + edge * 2;
+    canvas.height = source.height + edge * 2;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(source, edge, edge);
+    return canvas;
+}
+
+// Cleans, straightens and places a scan. Returns short notes on what was done.
+function prepareCertificate(scan, name, findDirection = true) {
+    const notes = [];
+    let { canvas: clean, removed } = cleanScan(scan);
+    const page = { x: 0, y: 0, w: clean.width, h: clean.height };
+    const tilt = detectTilt(clean, page); // the same for a sideways page
+    if (findDirection && isSideways(clean, tilt ?? 0)) {
+        scan = quarterTurn(scan);
+        clean = quarterTurn(clean);
+        notes.push('Turned upright');
+    }
+
+    currentMode = 'certificate';
+    activeSide = 'front';
+    draftTuning = false;
+    certificate = { name, scan, original: withWhiteEdge(scan), clean: withWhiteEdge(clean) };
+    const fields = certificateSettings.front;
+    const whole = { x: 0, y: 0, w: certificate.clean.width, h: certificate.clean.height };
+    // The page is straight from the start, and Reset brings it back to that
+    const level = tilt === null || Math.abs(tilt) < 0.05 ? 0 : Number((-tilt).toFixed(1));
+    fields.x.value = fields.y.value = 0;
+    fields.w.value = fields.h.value = 100;
+    fields.r.value = fields.r.defaultValue = level;
+    fields.polish.value = 1;
+    tuning.certificate.front = newTune();
+    fitCertificate(scan, whole);
+    editHistory.certificate = { undo: [], redo: [], current: takeSnapshot('certificate') };
+
+    if (tilt === null) notes.push('Check the tilt');
+    else if (level) notes.push(`Straightened ${Math.abs(level)}°`);
+    if (removed) notes.push('Margin marks removed');
+    return notes;
+}
+
+// Places the printed part of the page in the middle of the A4 sheet, at its real size
+// where possible, so that nothing at the edges is lost
+function fitCertificate(scan, whole) {
+    const straight = straighten('front', certificate.clean, whole);
+    const print = findPrint(straight.source) || straight.crop;
+    const ratio = whole.w / straight.crop.w; // the straightened copy may be smaller
+    const content = { x: print.x * ratio, y: print.y * ratio, w: print.w * ratio, h: print.h * ratio };
+    let scale = Math.min(A4_WIDTH * 0.92 / content.w, A4_HEIGHT * 0.96 / content.h);
+    let top = (A4_HEIGHT - content.h * scale) / 2;
+
+    // A scan in the shape of an A4 sheet shows the real size, and a short text stays at the top
+    if (Math.abs(scan.height / scan.width / (A4_HEIGHT / A4_WIDTH) - 1) < 0.06) {
+        scale = Math.min(scale, A4_HEIGHT / scan.height * 1.04);
+        const length = content.h * scale;
+        top = (A4_HEIGHT - length) / 2;
+        if (length < A4_HEIGHT * 0.85) {
+            const edge = (whole.h - scan.height) / 2;
+            top = clamp((content.y - edge) * scale, A4_HEIGHT * 0.02, A4_HEIGHT * 0.98 - length);
+        }
+    }
+    certificate.inset = {
+        left: content.x / whole.w,
+        top: content.y / whole.h,
+        right: 1 - (content.x + content.w) / whole.w,
+        bottom: 1 - (content.y + content.h) / whole.h
+    };
+    certificate.base = {
+        x: (A4_WIDTH - content.w * scale) / 2 - content.x * scale,
+        y: top - content.y * scale,
+        w: whole.w * scale,
+        h: whole.h * scale
+    };
+}
+
+turnBtn.addEventListener('click', () => {
+    if (!certificate) return;
+    const notes = prepareCertificate(quarterTurn(certificate.scan), certificate.name, false);
+    refreshUI();
+    showNote(notes.join(' · '));
+});
+
+function drawCertificate(ctx) {
+    const { base, inset, clean, original } = certificate;
+    const fields = certificateSettings.front;
+    const img = placeRect(base, fields);
+    const source = fields.polish.value ? clean : original;
+    const straight = straighten('front', source, { x: 0, y: 0, w: source.width, h: source.height });
+    const src = getTunedSource('front', straight.source, straight.crop, true);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(src.image, src.x, src.y, src.w, src.h, img.x, img.y, img.w, img.h);
+    layout.front = { win: { x: 0, y: 0, w: A4_WIDTH, h: A4_HEIGHT }, base, img, inset };
 }
 
 const noMargins = { left: 0, top: 0, right: 0, bottom: 0 };
@@ -1427,10 +1631,11 @@ async function optimizeAndGenerateBlob() {
     else setStatus(summary);
 }
 
-// Online: same name as the PDF. Smart: name of the front photo plus "-A4".
+// Online: same name as the PDF. Others: name of the certificate or front photo plus "-A4".
 function outputName() {
     const baseName = name => name.replace(/\.[^.]+$/, '');
-    return currentMode === 'online' ? `${baseName(pdfName)}.jpeg` : `${baseName(frontName)}-A4.jpeg`;
+    if (currentMode === 'online') return `${baseName(pdfName)}.jpeg`;
+    return `${baseName(currentMode === 'certificate' ? certificate.name : frontName)}-A4.jpeg`;
 }
 
 downloadBtn.addEventListener('click', async () => {
