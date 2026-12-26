@@ -7,7 +7,7 @@
     <title>NID Converter</title>
     <!-- Change the version below, everywhere on this page, with every update. Browsers keep old
          copies of these files, and a mix of old and new ones doesn't work together. -->
-    <link rel="stylesheet" href="style.css?v=2026-12-23">
+    <link rel="stylesheet" href="style.css?v=2026-12-26">
     <!-- PDF.js library -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <script>
@@ -115,8 +115,13 @@
                 <button class="text-btn" id="crop-btn" title="Cut away empty space around the certificate">Crop</button>
                 <button class="text-btn" id="erase-btn" title="Brush away small marks and spots">Eraser</button>
                 <span class="erase-tools" id="erase-tools" hidden>
-                    <label title="Brush size, also with the [ and ] keys">Size <input type="range" id="erase-size" min="10" max="250" value="45"></label>
+                    <label title="Brush size, also with the [ and ] keys">Size <input type="range" id="erase-size" min="6" max="250" value="45"></label>
+                    <button class="text-btn" id="find-spots" title="Point out small marks that stand away from the print">Find spots</button>
                     <button class="text-btn strong" id="erase-done">Done</button>
+                </span>
+                <span class="erase-tools" id="spot-tools" hidden>
+                    <button class="text-btn" id="spots-cancel">Cancel</button>
+                    <button class="text-btn strong" id="spots-remove">Remove</button>
                 </span>
                 <button class="text-btn" id="crop-cancel" hidden>Cancel</button>
                 <button class="text-btn strong" id="crop-apply" hidden>Apply crop</button>
@@ -128,42 +133,56 @@
                 <button class="text-btn" id="clear-btn">Clear</button>
             </div>
 
-            <div class="stage" id="stage">
-                <canvas id="preview-canvas"></canvas>
+            <div class="view" id="view">
+                <div class="stage" id="stage">
+                    <canvas id="preview-canvas"></canvas>
 
-                <div class="card-box" data-side="front" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
-                    <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
-                    <i data-edge="rotate" title="Drag to rotate"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8 A5 5 0 1 1 11 4 M11.5 1.5 V4.5 H8.5"/></svg></i>
-                </div>
-                <div class="card-box" data-side="back" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
-                    <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
-                    <i data-edge="rotate" title="Drag to rotate"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8 A5 5 0 1 1 11 4 M11.5 1.5 V4.5 H8.5"/></svg></i>
-                </div>
+                    <div class="card-box" data-side="front" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
+                        <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
+                        <i data-edge="rotate" title="Drag to rotate"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8 A5 5 0 1 1 11 4 M11.5 1.5 V4.5 H8.5"/></svg></i>
+                    </div>
+                    <div class="card-box" data-side="back" title="Drag to move, pull an edge to stretch. Hold Ctrl to turn off snapping">
+                        <i data-edge="left"></i><i data-edge="right"></i><i data-edge="top"></i><i data-edge="bottom"></i>
+                        <i data-edge="rotate" title="Drag to rotate"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8 A5 5 0 1 1 11 4 M11.5 1.5 V4.5 H8.5"/></svg></i>
+                    </div>
 
-                <div class="crop-box" id="crop-box" hidden>
-                    <i data-crop="n"></i><i data-crop="s"></i><i data-crop="w"></i><i data-crop="e"></i>
-                    <i data-crop="nw"></i><i data-crop="ne"></i><i data-crop="sw"></i><i data-crop="se"></i>
-                </div>
+                    <div class="crop-box" id="crop-box" hidden>
+                        <i data-crop="n"></i><i data-crop="s"></i><i data-crop="w"></i><i data-crop="e"></i>
+                        <i data-crop="nw"></i><i data-crop="ne"></i><i data-crop="sw"></i><i data-crop="se"></i>
+                    </div>
 
-                <div class="erase-layer" id="erase-layer" hidden>
-                    <i id="brush-ring"></i>
-                </div>
+                    <div class="erase-layer" id="erase-layer" hidden>
+                        <i id="brush-ring"></i>
+                    </div>
+                    <div class="spot-layer" id="spot-layer" hidden></div>
 
-                <button class="upload-box" data-pick="pdf">
-                    <strong>NID PDF</strong>
-                    <span>Drop the file here, or click to choose</span>
+                    <button class="upload-box" data-pick="pdf">
+                        <strong>NID PDF</strong>
+                        <span>Drop the file here, or click to choose</span>
+                    </button>
+                    <button class="upload-box" data-pick="certificate">
+                        <strong>Birth or death certificate</strong>
+                        <span>Drop one or more scans here, or click to choose. JPG, PNG or PDF</span>
+                    </button>
+                    <button class="upload-box" data-pick="front">
+                        <strong>Front image</strong>
+                        <span>Drop the photo here, or click to choose</span>
+                    </button>
+                    <button class="upload-box" data-pick="back">
+                        <strong>Back image</strong>
+                        <span>Drop the photo here, or click to choose</span>
+                    </button>
+                </div>
+            </div>
+
+            <div class="zoom-bar" id="zoom-bar" hidden>
+                <span id="zoom-hint"></span>
+                <button class="icon-btn" id="zoom-out" aria-label="Zoom out" title="Zoom out (− key)">
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8 H13"/></svg>
                 </button>
-                <button class="upload-box" data-pick="certificate">
-                    <strong>Birth or death certificate</strong>
-                    <span>Drop one or more scans here, or click to choose. JPG, PNG or PDF</span>
-                </button>
-                <button class="upload-box" data-pick="front">
-                    <strong>Front image</strong>
-                    <span>Drop the photo here, or click to choose</span>
-                </button>
-                <button class="upload-box" data-pick="back">
-                    <strong>Back image</strong>
-                    <span>Drop the photo here, or click to choose</span>
+                <button class="text-btn" id="zoom-fit" title="Show the whole page (0 key)">100%</button>
+                <button class="icon-btn" id="zoom-in" aria-label="Zoom in" title="Zoom in (+ key, or Ctrl and the mouse wheel)">
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8 H13 M8 3 V13"/></svg>
                 </button>
             </div>
         </div>
@@ -191,10 +210,12 @@
     <!-- Hidden canvas for actual high-res rendering -->
     <canvas id="render-canvas" hidden></canvas>
 
-    <script src="shared.js?v=2026-12-23"></script>
-    <script src="certificate.js?v=2026-12-23"></script>
-    <script src="batch.js?v=2026-12-23"></script>
-    <script src="main.js?v=2026-12-23"></script>
+    <script src="shared.js?v=2026-12-26"></script>
+    <script src="certificate.js?v=2026-12-26"></script>
+    <script src="eraser.js?v=2026-12-26"></script>
+    <script src="batch.js?v=2026-12-26"></script>
+    <script src="zoom.js?v=2026-12-26"></script>
+    <script src="main.js?v=2026-12-26"></script>
 </body>
 
 </html>

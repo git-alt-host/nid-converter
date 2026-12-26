@@ -344,7 +344,7 @@ footer {
 }
 
 /* As large as the window allows, always in A4 proportion */
-.page { width: min(100cqw, (100cqh - 36px) * 2480 / 3508); }
+.page { position: relative; width: min(100cqw, (100cqh - 36px) * 2480 / 3508); }
 
 .workspace:has(.batch:not([hidden])) .page { width: min(100cqw - 124px, (100cqh - 36px) * 2480 / 3508); }
 
@@ -430,13 +430,40 @@ footer {
 
 .page-bar .text-btn { flex-shrink: 0; }
 
+/* The window onto the page; scrolls when zoomed in */
+.view {
+    aspect-ratio: 2480 / 3508;
+    overflow: hidden;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16), 0 8px 24px rgba(0, 0, 0, 0.07);
+}
+
+.view.zoomed { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.view.panning, .view.panning * { cursor: grab !important; }
+.view.panning:active, .view.panning:active * { cursor: grabbing !important; }
+
 .stage {
     position: relative;
+    width: calc(var(--zoom, 1) * 100%);
     aspect-ratio: 2480 / 3508;
     overflow: hidden;
     background: #fff;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16), 0 8px 24px rgba(0, 0, 0, 0.07);
 }
+
+/* In the free space under the page, so it never covers the document */
+.zoom-bar {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    left: 0;
+    display: flex;
+    align-items: center;
+    height: 24px;
+    color: var(--muted);
+}
+
+.zoom-bar .icon-btn { height: 22px; }
+.zoom-bar .icon-btn + .text-btn { min-width: 44px; margin: 0; text-align: center; font-variant-numeric: tabular-nums; }
+#zoom-hint { flex: 1; min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 
 #preview-canvas {
     display: block;
@@ -620,6 +647,21 @@ footer {
     pointer-events: none;
 }
 
+/* Spots the app found: a click on one keeps it */
+.spot-layer { position: absolute; inset: 0; z-index: 4; }
+
+.spot-layer button {
+    position: absolute;
+    aspect-ratio: 1;
+    min-width: 18px;
+    transform: translate(-50%, -50%);
+    border: 2px solid #e5348b;
+    border-radius: 50%;
+}
+
+.spot-layer button:hover { background: rgba(229, 52, 139, 0.18); }
+.spot-layer button[aria-pressed="false"] { border: 2px dashed #8a938f; }
+
 /* Alignment guides */
 .guide {
     position: absolute;
@@ -645,7 +687,9 @@ footer {
 @media (max-width: 620px) {
     body { flex-direction: column-reverse; justify-content: flex-end; height: auto; }
     .sidebar { container-type: normal; flex: none; border-right: none; border-top: 1px solid var(--line); }
-    .workspace { container-type: normal; flex: none; padding: 4px 16px 16px; }
+    .workspace { container-type: normal; flex: none; padding: 4px 16px 28px; }
+    .erase-tools input { width: 84px; }
+    .erase-tools { gap: 12px; }
     .page, .workspace:has(.batch:not([hidden])) .page { width: 100%; }
     .workspace:has(.batch:not([hidden])) { flex-direction: column-reverse; align-items: stretch; }
     .batch { flex: none; margin: 0; }

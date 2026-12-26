@@ -131,7 +131,7 @@ const pickModes = { pdf: 'online', front: 'smart', back: 'smart', certificate: '
 
 // Brings the whole interface in line with the current mode and loaded files
 function refreshUI() {
-    cropping = null;
+    cropping = spots = null;
     erasing = false;
     document.querySelectorAll('#mode-switch button').forEach(b => {
         b.classList.toggle('active', b.dataset.mode === currentMode);
@@ -150,6 +150,7 @@ function refreshUI() {
     turnBtn.hidden = !isReady() || !single;
     showCropTool();
     showEraser();
+    showZoom();
     document.getElementById('side-switch').hidden = single;
     document.getElementById('position-title').hidden = !single;
     tuneBoth.parentElement.hidden = single;
@@ -319,15 +320,22 @@ function render() {
     }
     else if (cachedSourceCanvas) drawCroppedImages(ctx, cachedSourceCanvas);
 
-    previewCanvas.width = Math.round(A4_WIDTH / 3);
-    previewCanvas.height = Math.round(A4_HEIGHT / 3);
-    previewCanvas.getContext('2d').drawImage(renderCanvas, 0, 0, previewCanvas.width, previewCanvas.height);
+    drawPreview();
     updateCardBoxes();
+}
+
+// Puts the sheet on the screen, in full detail when zoomed in
+function drawPreview() {
+    const shrink = zoom > 1 ? 1 : 3;
+    previewCanvas.width = Math.round(A4_WIDTH / shrink);
+    previewCanvas.height = Math.round(A4_HEIGHT / shrink);
+    previewCanvas.getContext('2d').drawImage(renderCanvas, 0, 0, previewCanvas.width, previewCanvas.height);
 }
 
 // Redraw at most once per frame, then recalculate the output file once things settle
 function requestUpdate() {
     if (!isReady()) return;
+    if (spots) finishSpots(false); // their places on the sheet may change
     if (renderFrame === null) renderFrame = requestAnimationFrame(render);
     if (cropping) return; // nothing to save until the crop is applied
     if (currentMode === 'certificate') scanChanged();
@@ -1225,6 +1233,7 @@ cropBtn.addEventListener('click', () => {
     cropping = certificateSettings.front.crop.value
         ? { ...certificateSettings.front.crop.value }
         : { x: inset.left, y: inset.top, w: 1 - inset.left - inset.right, h: 1 - inset.top - inset.bottom };
+    showZoom();
     clearTimeout(debounceTimer);
     outputVersion++; // stop a save file that is still being made
     outputDirty = false;
@@ -1302,73 +1311,11 @@ const brushRing = document.getElementById('brush-ring');
 let erasing = false;
 let stroke = null; // the stroke being drawn
 
-// Small copies of the pages, to look up the color around a mark quickly
-const pageColors = new WeakMap();
-
-function colorsOf(page) {
-    if (!pageColors.has(page)) {
-        const scale = Math.min(1, 1250 / Math.max(page.width, page.height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(page.width * scale);
-        canvas.height = Math.round(page.height * scale);
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        ctx.drawImage(page, 0, 0, canvas.width, canvas.height);
-        pageColors.set(page, { scale, pixels: ctx.getImageData(0, 0, canvas.width, canvas.height) });
-    }
-    return pageColors.get(page);
-}
-
-// What to paint over a spot: the paper or the watermark around it, never the dark ink
-function colorAround(page, x, y, radius) {
-    const { scale, pixels: { data, width, height } } = colorsOf(page);
-    const light = [];
-    for (let i = 0; i < 48; i++) {
-        const reach = radius * scale * 1.25 + (i % 2 ? 2 : 5);
-        const u = Math.round(x * scale + Math.cos(i * Math.PI / 24) * reach);
-        const v = Math.round(y * scale + Math.sin(i * Math.PI / 24) * reach);
-        if (u < 0 || v < 0 || u >= width || v >= height) continue;
-        const p = (v * width + u) * 4;
-        const color = [data[p], data[p + 1], data[p + 2]];
-        if (Math.max(...color) >= 190) light.push(color);
-    }
-    if (light.length < 12) return '#ffffff';
-    // The most common color wins, so the blurry edges of nearby letters don't mix in
-    let alike = [];
-    light.forEach(a => {
-        const group = light.filter(b => a.every((value, c) => Math.abs(value - b[c]) < 24));
-        if (group.length > alike.length) alike = group;
-    });
-    const color = [0, 1, 2].map(c => Math.round(alike.reduce((total, one) => total + one[c], 0) / alike.length));
-    return Math.min(...color) > 232 ? '#ffffff' : `rgb(${color.join()})`;
-}
-
-// Goes along a stroke from one of its points on. Calls dab(x, y, radius, color) in page pixels.
-function followStroke({ size, points }, page, first, dab) {
-    const radius = size * page.width / 2;
-    const at = i => ({ x: points[i * 2] * page.width, y: points[i * 2 + 1] * page.height });
-    for (let i = first; i < points.length / 2; i++) {
-        const to = at(i), from = i ? at(i - 1) : to;
-        const steps = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / (radius * 0.5)));
-        for (let s = 1; s <= steps; s++) {
-            const x = from.x + (to.x - from.x) * s / steps, y = from.y + (to.y - from.y) * s / steps;
-            dab(x, y, radius, colorAround(page, x, y, radius));
-        }
-    }
-}
-
-function paintDot(ctx, x, y, radius, color) {
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
-}
-
 let erasedCache = null; // { page, strokes, keys, canvas }
 
-// The page with all eraser strokes applied
-function withoutErased(page) {
+// A copy of the page with all eraser strokes applied, for drawing and for erasing more
+function erasedPage(page) {
     const strokes = certificateSettings.front.erase.value;
-    if (!strokes.length) return page;
     if (erasedCache?.page === page && erasedCache.strokes === strokes) return erasedCache.canvas;
 
     // Usually there is just one stroke more than last time
@@ -1379,16 +1326,17 @@ function withoutErased(page) {
         canvas = document.createElement('canvas');
         canvas.width = page.width;
         canvas.height = page.height;
-        canvas.getContext('2d').drawImage(page, 0, 0);
+        canvas.getContext('2d', { willReadFrequently: true }).drawImage(page, 0, 0);
     }
     const ctx = canvas.getContext('2d');
-    strokes.slice(reuse ? erasedCache.keys.length : 0).forEach(s => {
-        followStroke(s, page, 0, (...dot) => paintDot(ctx, ...dot));
-    });
+    const polished = certificateSettings.front.polish.value === 1;
+    strokes.slice(reuse ? erasedCache.keys.length : 0).forEach(s => eraseStroke(ctx, s, polished));
     erasedCache = { page, strokes, keys, canvas };
     straightCache.front = tunedCache.front = null; // made from the canvas as it was before
     return canvas;
 }
+
+const withoutErased = page => certificateSettings.front.erase.value.length ? erasedPage(page) : page;
 
 // How the page lies on the sheet: converts between A4 pixels and page pixels
 function pageMapping() {
@@ -1401,6 +1349,14 @@ function pageMapping() {
     const middle = { x: page.width / 2, y: page.height / 2 };
     return {
         scale: Math.sqrt(scaleX * scaleY),
+        // Sets a canvas up to draw in page pixels
+        apply(ctx) {
+            ctx.translate(img.x - part.x * page.width * scaleX, img.y - part.y * page.height * scaleY);
+            ctx.scale(scaleX, scaleY);
+            ctx.translate(middle.x, middle.y);
+            ctx.rotate(angle);
+            ctx.translate(-middle.x, -middle.y);
+        },
         toPage(x, y) {
             const dx = (x - img.x) / scaleX + part.x * page.width - middle.x;
             const dy = (y - img.y) / scaleY + part.y * page.height - middle.y;
@@ -1420,8 +1376,9 @@ function pageMapping() {
 function showEraser() {
     const single = currentMode === 'certificate' && isReady();
     eraseBtn.hidden = !single || erasing || !!cropping;
-    document.getElementById('erase-tools').hidden = !erasing;
-    eraseLayer.hidden = !erasing;
+    document.getElementById('erase-tools').hidden = !erasing || !!spots;
+    document.getElementById('spot-tools').hidden = spotLayer.hidden = !spots;
+    eraseLayer.hidden = !erasing || !!spots;
     if (single && !cropping) {
         [cropBtn, turnBtn, document.getElementById('clear-btn'), document.querySelector('.text-btn[data-pick="certificate"]')]
             .forEach(button => { button.hidden = erasing; });
@@ -1431,10 +1388,10 @@ function showEraser() {
 function setErasing(on) {
     if (on && !certificate) return;
     erasing = on;
-    stroke = null;
+    stroke = spots = null;
     showEraser();
     showNote(on ? 'Brush over a mark to erase it' : '');
-    if (on) placeRing(A4_WIDTH / 2, A4_HEIGHT / 2);
+    if (on) placeRing(...viewCenter());
     render();
 }
 
@@ -1451,13 +1408,74 @@ function setBrushSize(size) {
 
 eraseBtn.addEventListener('click', () => setErasing(true));
 document.getElementById('erase-done').addEventListener('click', () => setErasing(false));
-eraseSize.addEventListener('input', () => placeRing(A4_WIDTH / 2, A4_HEIGHT / 2)); // shows the size on the page
+eraseSize.addEventListener('input', () => placeRing(...viewCenter())); // shows the size on the page
+
+// The app points out what may be spots; only those the user agrees with are erased
+const spotLayer = document.getElementById('spot-layer');
+let spots = null; // [{ x, y, size, remove }] while they are shown
+
+document.getElementById('find-spots').addEventListener('click', () => {
+    if (renderFrame !== null) render();
+    const polished = certificateSettings.front.polish.value === 1;
+    const page = erasedPage(shownPage()), mapping = pageMapping();
+    const onSheet = spot => mapping.toSheet(spot.x * page.width, spot.y * page.height);
+    const found = findSpots(page, polished).filter(spot => {
+        const { x, y } = onSheet(spot);
+        return x > 0 && y > 0 && x < A4_WIDTH && y < A4_HEIGHT;
+    });
+    if (!found.length) {
+        showNote('No loose spots found. Use the brush for marks near the print');
+        return;
+    }
+    spots = found.map(spot => ({ ...spot, remove: true }));
+    spotLayer.replaceChildren(...spots.map((spot, i) => {
+        const { x, y } = onSheet(spot);
+        const ring = document.createElement('button');
+        ring.style.left = `${x / A4_WIDTH * 100}%`;
+        ring.style.top = `${y / A4_HEIGHT * 100}%`;
+        ring.style.width = `${spot.size * page.width * mapping.scale / A4_WIDTH * 140}%`;
+        ring.title = 'Click to keep or remove this mark';
+        ring.setAttribute('aria-label', `Spot ${i + 1}`);
+        ring.addEventListener('click', () => {
+            spot.remove = !spot.remove;
+            countSpots();
+        });
+        return ring;
+    }));
+    showEraser();
+    countSpots();
+});
+
+function countSpots() {
+    [...spotLayer.children].forEach((ring, i) => ring.setAttribute('aria-pressed', spots[i].remove));
+    const count = spots.filter(spot => spot.remove).length;
+    const button = document.getElementById('spots-remove');
+    button.innerText = `Remove ${count}`;
+    button.disabled = !count;
+    pageLabel.innerText = 'Check the rings. Click one to keep that mark';
+}
+
+function finishSpots(remove) {
+    if (!spots) return;
+    const { erase } = certificateSettings.front;
+    const strokes = spots.filter(spot => spot.remove).map(({ x, y, size }) => ({ size, points: [x, y] }));
+    spots = null;
+    showEraser();
+    showNote(remove ? `${strokes.length} ${strokes.length === 1 ? 'spot' : 'spots'} removed` : 'Brush over a mark to erase it');
+    if (!remove) return;
+    erase.value = [...erase.value, ...strokes];
+    requestUpdate();
+    recordHistory();
+}
+
+document.getElementById('spots-remove').addEventListener('click', () => finishSpots(true));
+document.getElementById('spots-cancel').addEventListener('click', () => finishSpots(false));
 
 window.addEventListener('keydown', (e) => {
     if (!erasing || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === '[') setBrushSize(eraseSize.value * 0.8);
     else if (e.key === ']') setBrushSize(eraseSize.value * 1.25);
-    else if (e.key === 'Escape') setErasing(false);
+    else if (e.key === 'Escape') spots ? finishSpots(false) : setErasing(false);
     else return;
     e.preventDefault();
 });
@@ -1468,19 +1486,31 @@ window.addEventListener('keydown', (e) => {
         return { x: (e.clientX - rect.left) / rect.width * A4_WIDTH, y: (e.clientY - rect.top) / rect.height * A4_HEIGHT };
     };
 
-    // Adds a point and shows the result at once; the page itself is redone when the stroke ends
-    const extend = (e) => {
+    // The page itself is redone when the stroke ends
+    const addPoint = (e) => {
         const { x, y } = sheetPoint(e);
         const { mapping, page, points } = stroke;
         const spot = mapping.toPage(x, y);
         const short = value => Math.round(value * 1e5) / 1e5;
-        points.push(short(spot.x / page.width), short(spot.y / page.height));
+        const to = [short(spot.x / page.width), short(spot.y / page.height)];
+        if (points.at(-2) === to[0] && points.at(-1) === to[1]) return;
+        points.push(...to);
+    };
+
+    // Shows at once what the new points of the stroke do
+    const showStroke = () => {
+        const { mapping, page, points, size, shown } = stroke;
+        if (shown === points.length) return;
+        stroke.shown = points.length;
         const ctx = previewCanvas.getContext('2d');
-        const zoom = previewCanvas.width / A4_WIDTH;
-        followStroke(stroke, page, points.length / 2 - 1, (px, py, radius, color) => {
-            const on = mapping.toSheet(px, py);
-            paintDot(ctx, on.x * zoom, on.y * zoom, radius * mapping.scale * zoom, color);
-        });
+        const last = points.slice(Math.max(0, shown - 2)).map((value, i) => value * (i % 2 ? page.height : page.width));
+        const patch = healPiece(page.getContext('2d'), last, size * page.width / 2, certificateSettings.front.polish.value === 1);
+        if (!patch) return;
+        ctx.save();
+        ctx.scale(previewCanvas.width / A4_WIDTH, previewCanvas.height / A4_HEIGHT);
+        mapping.apply(ctx);
+        ctx.drawImage(patch.image, patch.x, patch.y);
+        ctx.restore();
     };
 
     eraseLayer.addEventListener('pointerdown', (e) => {
@@ -1488,17 +1518,20 @@ window.addEventListener('keydown', (e) => {
         e.preventDefault();
         if (renderFrame !== null) render();
         eraseLayer.setPointerCapture(e.pointerId);
-        const mapping = pageMapping(), page = shownPage();
-        stroke = { mapping, page, pointer: e.pointerId, size: eraseSize.value / mapping.scale / page.width, points: [] };
+        const mapping = pageMapping(), page = erasedPage(shownPage());
+        stroke = { mapping, page, pointer: e.pointerId, size: eraseSize.value / mapping.scale / page.width, points: [], shown: 0 };
         const { x, y } = sheetPoint(e);
         placeRing(x, y);
-        extend(e);
+        addPoint(e);
+        showStroke();
     });
     eraseLayer.addEventListener('pointermove', (e) => {
         if (stroke && e.pointerId !== stroke.pointer) return;
         const { x, y } = sheetPoint(e);
         placeRing(x, y);
-        if (stroke) (e.getCoalescedEvents?.() || []).concat(e).forEach(extend);
+        if (!stroke) return;
+        (e.getCoalescedEvents?.() || []).concat(e).forEach(addPoint);
+        showStroke();
     });
     ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(name => {
         eraseLayer.addEventListener(name, (e) => {
