@@ -1311,27 +1311,31 @@ const brushRing = document.getElementById('brush-ring');
 let erasing = false;
 let stroke = null; // the stroke being drawn
 
-let erasedCache = null; // { page, strokes, keys, canvas }
+let erasedCache = null; // { page, strokes, keys, patches, canvas }
 
 // A copy of the page with all eraser strokes applied, for drawing and for erasing more
 function erasedPage(page) {
     const strokes = certificateSettings.front.erase.value;
     if (erasedCache?.page === page && erasedCache.strokes === strokes) return erasedCache.canvas;
 
-    // Usually there is just one stroke more than last time
+    // Usually there is just one stroke more than last time, or one less after an undo
     const keys = strokes.map(s => JSON.stringify(s));
-    const reuse = erasedCache?.page === page && erasedCache.keys.every((key, i) => key === keys[i]);
-    let canvas = erasedCache?.canvas;
-    if (!reuse) {
+    const old = erasedCache?.page === page ? erasedCache : null;
+    let same = 0;
+    while (old && same < keys.length && old.keys[same] === keys[same]) same++;
+    const patches = old ? old.patches.slice(0, same) : [];
+    let canvas = old?.canvas;
+    if (!old || same < old.keys.length) {
         canvas = document.createElement('canvas');
         canvas.width = page.width;
         canvas.height = page.height;
         canvas.getContext('2d', { willReadFrequently: true }).drawImage(page, 0, 0);
+        patches.flat().forEach(patch => canvas.getContext('2d').drawImage(patch.image, patch.x, patch.y));
     }
     const ctx = canvas.getContext('2d');
     const polished = certificateSettings.front.polish.value === 1;
-    strokes.slice(reuse ? erasedCache.keys.length : 0).forEach(s => eraseStroke(ctx, s, polished));
-    erasedCache = { page, strokes, keys, canvas };
+    strokes.slice(same).forEach(s => patches.push(eraseStroke(ctx, s, polished)));
+    erasedCache = { page, strokes, keys, patches, canvas };
     straightCache.front = tunedCache.front = null; // made from the canvas as it was before
     return canvas;
 }
@@ -1504,7 +1508,7 @@ window.addEventListener('keydown', (e) => {
         stroke.shown = points.length;
         const ctx = previewCanvas.getContext('2d');
         const last = points.slice(Math.max(0, shown - 2)).map((value, i) => value * (i % 2 ? page.height : page.width));
-        const patch = healPiece(page.getContext('2d'), last, size * page.width / 2, certificateSettings.front.polish.value === 1);
+        const patch = healPiece(page.getContext('2d'), last, size * page.width / 2, certificateSettings.front.polish.value === 1, true);
         if (!patch) return;
         ctx.save();
         ctx.scale(previewCanvas.width / A4_WIDTH, previewCanvas.height / A4_HEIGHT);
